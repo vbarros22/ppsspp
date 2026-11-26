@@ -85,6 +85,33 @@ static double lastFlipTime = 0.0;
 // Frames that spend this long compiling are logged.
 static constexpr double JIT_STALL_LOG_SECONDS = 0.002;
 
+double g_perfRunSec = 0.0;
+double g_perfGeSec = 0.0;
+double g_perfHleSec = 0.0;
+static double perfLastTime = 0.0;
+static int perfLastFlips = 0;
+
+static void LogPerfSplit(double now) {
+	if (perfLastTime == 0.0) {
+		perfLastTime = now;
+		perfLastFlips = actualFlips;
+		g_perfRunSec = g_perfGeSec = g_perfHleSec = 0.0;
+		return;
+	}
+	const double elapsed = now - perfLastTime;
+	if (elapsed < 2.0)
+		return;
+	const int flips = actualFlips - perfLastFlips;
+	const double perFlip = flips > 0 ? 1000.0 / flips : 0.0;
+	const double cpuOnly = g_perfRunSec - g_perfHleSec;
+	NOTICE_LOG(Log::JIT, "Perf: %d flips in %0.2f s (%0.1f fps). Per flip ms: total %0.1f, CPU loop %0.1f (emulated code+timing %0.1f, HLE %0.1f of which GE %0.1f), outside loop %0.1f",
+		flips, elapsed, flips / elapsed, elapsed * perFlip, g_perfRunSec * perFlip, cpuOnly * perFlip,
+		g_perfHleSec * perFlip, g_perfGeSec * perFlip, (elapsed - g_perfRunSec) * perFlip);
+	perfLastTime = now;
+	perfLastFlips = actualFlips;
+	g_perfRunSec = g_perfGeSec = g_perfHleSec = 0.0;
+}
+
 static double CheckJitStall(double now) {
 	const MIPSComp::JitCompileTimes &cur = MIPSComp::g_jitCompileTimes;
 	const MIPSComp::JitCompileTimes &last = lastFlipJitTimes;
@@ -111,6 +138,7 @@ static double CheckJitStall(double now) {
 static void CalculateFPS() {
 	double now = time_now_d();
 	const double jitSeconds = CheckJitStall(now);
+	LogPerfSplit(now);
 	if (g_Config.iJitBenchFlip > 0 && actualFlips == g_Config.iJitBenchFlip) {
 		mipsr4k.BenchmarkJitDeferred();
 	}

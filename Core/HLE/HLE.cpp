@@ -31,6 +31,7 @@
 #include "Common/Serialize/SerializeFuncs.h"
 #include "Common/StringUtils.h"
 #include "Common/TimeUtil.h"
+#include "Core/HW/Display.h"
 #include "Core/Config.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
@@ -1119,7 +1120,9 @@ static void CallSyscallWithFlags(MIPSState *mips, const HLEFunction *info) {
 	} else if ((flags & HLE_NOT_IN_INTERRUPT) && __IsInInterrupt()) {
 		RETURN(hleLogDebug(Log::HLE, SCE_KERNEL_ERROR_ILLEGAL_CONTEXT, "in interrupt"));
 	} else {
+		const double perfStart = time_now_d();
 		info->func(mips);
+		g_perfHleSec += time_now_d() - perfStart;
 	}
 
 	// Now, g_stackSize should be back to 0. Enable this for "pedantic mode", will find a lot of problems.
@@ -1145,7 +1148,9 @@ static void CallSyscallWithoutFlags(MIPSState *mips, const HLEFunction *info) {
 	}
 	g_syscallPC = mips->pc;
 
+	const double perfStart = time_now_d();
 	info->func(mips);
+	g_perfHleSec += time_now_d() - perfStart;
 
 	// Now, g_stackSize should be back to 0. Enable this for "pedantic mode", will find a lot of problems.
 	// Check g_stack[0] in the debugger.

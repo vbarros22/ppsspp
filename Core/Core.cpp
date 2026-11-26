@@ -33,7 +33,9 @@
 #include "Common/GPU/GraphicsContext.h"
 #include "Common/Log.h"
 #include "Common/StringUtils.h"
+#include "Common/TimeUtil.h"
 #include "Core/Core.h"
+#include "Core/HW/Display.h"
 #include "Core/Config.h"
 #include "Core/HLE/HLE.h"
 #include "Core/Debugger/MemBlockInfo.h"
@@ -438,7 +440,11 @@ void Core_RunLoopUntil(u64 globalticks) {
 			break;
 		}
 		case CORE_RUNNING_CPU:
+		{
+			const double perfStart = time_now_d();
 			mipsr4k.RunLoopUntil(globalticks);
+			g_perfRunSec += time_now_d() - perfStart;
+		}
 			if (coreState == CORE_RUNNING_CPU) {
 				// If we are still running, we must have reached the end of a frame.
 				coreState = CORE_NEXTFRAME;

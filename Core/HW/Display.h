@@ -17,6 +17,12 @@
 
 #pragma once
 
+// Time spent this period in the CPU loop, GE list processing and HLE calls (seconds, nested:
+// GE and HLE are inside the CPU loop, and GE can be inside HLE). Logged every couple of seconds.
+extern double g_perfRunSec;
+extern double g_perfGeSec;
+extern double g_perfHleSec;
+
 #include <cstdint>
 #include <functional>
 
