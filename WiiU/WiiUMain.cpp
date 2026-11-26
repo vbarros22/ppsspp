@@ -29,6 +29,7 @@
 #include <whb/proc.h>
 
 #include "ppsspp_config.h"
+#include "Common/MemoryUtil.h"
 #include "Common/CommonTypes.h"
 #include "Common/File/Path.h"
 #include "Common/GPU/GraphicsContext.h"
@@ -228,7 +229,7 @@ bool System_GetPropertyBool(SystemProperty prop) {
 	switch (prop) {
 	case SYSPROP_HAS_BACK_BUTTON: return true;
 	case SYSPROP_APP_GOLD: return false;
-	case SYSPROP_CAN_JIT: return false;
+	case SYSPROP_CAN_JIT: return WiiUCodegenAvailable();
 	default: return false;
 	}
 }

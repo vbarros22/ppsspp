@@ -2137,7 +2137,12 @@ void Config::PostLoadCleanup() {
 	}
 
 	// Override ppsspp.ini JIT value to prevent crashing
+#if PPSSPP_ARCH(POWERPC)
+	// The PowerPC JIT is new, so it's not the default, but it can be picked where it can run.
+	jitForcedOff = !System_GetPropertyBool(SYSPROP_CAN_JIT) && (g_Config.iCpuCore == (int)CPUCore::JIT || g_Config.iCpuCore == (int)CPUCore::JIT_IR);
+#else
 	jitForcedOff = DefaultCpuCore() != (int)CPUCore::JIT && (g_Config.iCpuCore == (int)CPUCore::JIT || g_Config.iCpuCore == (int)CPUCore::JIT_IR);
+#endif
 	if (jitForcedOff) {
 		iCpuCore = (int)CPUCore::IR_INTERPRETER;
 	}

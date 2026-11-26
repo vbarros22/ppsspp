@@ -1,0 +1,128 @@
+// Copyright (c) 2026- PPSSPP Project.
+
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, version 2.0 or later versions.
+
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License 2.0 for more details.
+
+// A copy of the GPL 2.0 should have been included with the program.
+// If not, see http://www.gnu.org/licenses/
+
+// IR to 32-bit PowerPC (Wii U Espresso). First stage: no register cache, guest registers live in
+// MIPSState and every op loads and stores them. Ops without a native version call the IR
+// interpreter for that one instruction.
+
+#pragma once
+
+#include <string>
+#include <vector>
+
+#include "Common/PpcEmitter.h"
+#include "Core/MIPS/IR/IRJit.h"
+#include "Core/MIPS/IR/IRNativeCommon.h"
+#include "Core/MIPS/JitCommon/JitState.h"
+#include "Core/MIPS/JitCommon/JitCommon.h"
+
+namespace MIPSComp {
+
+class PpcJitBackend : public PpcGen::PpcCodeBlock, public IRNativeBackend {
+public:
+	PpcJitBackend(JitOptions &jo);
+	~PpcJitBackend();
+
+	bool DescribeCodePtr(const u8 *ptr, std::string &name) const override;
+
+	void GenerateFixedCode(MIPSState *mipsState) override;
+	bool CompileBlock(int block_num, u32 startPC, const IRInst *instructions, int count) override;
+	void ClearAllBlocks() override;
+	void InvalidateBlock(int block_num) override;
+
+	void GetFixedCodeLabels(std::vector<IRNativeFixedCodeLabel> &labels) const override;
+
+	const CodeBlockCommon &CodeBlock() const override {
+		return *this;
+	}
+
+private:
+	void OverwriteExit(int srcOffset, int len, int block_num) override;
+
+	void CompIR_Arith(IRInst inst) override;
+	void CompIR_Assign(IRInst inst) override;
+	void CompIR_Basic(IRInst inst) override;
+	void CompIR_Bits(IRInst inst) override;
+	void CompIR_Breakpoint(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_Compare(IRInst inst) override;
+	void CompIR_CondAssign(IRInst inst) override;
+	void CompIR_CondStore(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_Div(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_Exit(IRInst inst) override;
+	void CompIR_ExitIf(IRInst inst) override;
+	void CompIR_FArith(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_FAssign(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_FCompare(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_FCondAssign(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_FCvt(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_FLoad(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_FRound(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_FSat(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_FSpecial(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_FStore(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_Generic(IRInst inst) override;
+	void CompIR_HiLo(IRInst inst) override;
+	void CompIR_Interpret(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_Load(IRInst inst) override;
+	void CompIR_LoadShift(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_Logic(IRInst inst) override;
+	void CompIR_Mult(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_RoundingMode(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_Shift(IRInst inst) override;
+	void CompIR_Store(IRInst inst) override;
+	void CompIR_StoreShift(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_System(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_Transfer(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_VecArith(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_VecAssign(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_VecHoriz(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_VecLoad(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_VecPack(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_VecStore(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_ValidateAddress(IRInst inst) override { CompIR_Generic(inst); }
+
+	void LoadGPR(PpcGen::PpcReg r, IRReg ir);
+	void StoreGPR(PpcGen::PpcReg r, IRReg ir);
+	// Host address of the guest address in `addrReg` plus `offset`, as the index for an indexed
+	// access off MEMBASEREG. Returns the register holding it.
+	PpcGen::PpcReg GuestAddress(PpcGen::PpcReg addrReg, s32 offset, PpcGen::PpcReg temp);
+	void WriteConstExit(uint32_t pc);
+	void SaveDowncount();
+	void LoadDowncount();
+
+	JitOptions &jo;
+
+	const u8 *outerLoop_ = nullptr;
+	const u8 *outerLoopPCInR3_ = nullptr;
+	const u8 *dispatcherCheckCoreState_ = nullptr;
+	const u8 *dispatcherPCInR3_ = nullptr;
+	const u8 *dispatcherNoCheck_ = nullptr;
+
+	int jitStartOffset_ = 0;
+	int compilingBlockNum_ = -1;
+	int logBlocks_ = 0;
+};
+
+class PpcJit : public IRNativeJit {
+public:
+	PpcJit(MIPSState *mipsState)
+		: IRNativeJit(mipsState), ppcBackend_(jo) {
+		Init(ppcBackend_);
+	}
+
+private:
+	PpcJitBackend ppcBackend_;
+};
+
+}  // namespace MIPSComp

@@ -50,6 +50,9 @@
 #include "../RiscV/RiscVJit.h"
 #elif PPSSPP_ARCH(LOONGARCH64)
 #include "../LoongArch64/LoongArch64Jit.h"
+#elif PPSSPP_ARCH(POWERPC) && PPSSPP_PLATFORM(WIIU)
+#include "Common/MemoryUtil.h"
+#include "../PPC/PpcJit.h"
 #endif
 
 namespace MIPSComp {
@@ -104,6 +107,10 @@ namespace MIPSComp {
 		return new MIPSComp::RiscVJit(mipsState);
 #elif PPSSPP_ARCH(LOONGARCH64)
 		return new MIPSComp::LoongArch64Jit(mipsState);
+#elif PPSSPP_ARCH(POWERPC) && PPSSPP_PLATFORM(WIIU)
+		if (WiiUCodegenAvailable())
+			return new MIPSComp::PpcJit(mipsState);
+		return new MIPSComp::IRInterpreterJit(mipsState);
 #else
 		// No native JIT for this architecture.
 		return new MIPSComp::IRInterpreterJit(mipsState);

@@ -89,6 +89,8 @@ add_library(Common STATIC
 	LoongArchCPUDetect.cpp
 	LoongArch64Emitter.cpp
 	LoongArch64Emitter.h
+	PpcEmitter.cpp
+	PpcEmitter.h
 	${CommonD3D}
 	${CommonMetal}
 	${CommonVR}

@@ -84,6 +84,11 @@ public:
 
 		region = (u8 *)jitController.rx_addr;
 		writableRegion = (u8 *)jitController.rw_addr;
+#elif PPSSPP_PLATFORM(WIIU)
+		// The codegen area can only be written by the kernel (OSCodegenCopy), so the code is built
+		// in a shadow copy and copied over when the icache is flushed.
+		region = (u8 *)AllocateExecutableMemory(region_size);
+		writableRegion = region ? (u8 *)AllocateMemoryPages(region_size, MEM_PROT_READ | MEM_PROT_WRITE) : nullptr;
 #else // PPSSPP_PLATFORM(SWITCH)
 		// The protection will be set to RW if PlatformIsWXExclusive.
 		region = (u8 *)AllocateExecutableMemory(region_size);
@@ -162,7 +167,10 @@ public:
 
 	// Call this when shutting down. Don't rely on the destructor, even though it'll do the job.
 	void FreeCodeSpace() {
-#if !PPSSPP_PLATFORM(SWITCH)
+#if PPSSPP_PLATFORM(WIIU)
+		FreeMemoryPages(writableRegion, region_size);
+		FreeExecutableMemory(region, region_size);
+#elif !PPSSPP_PLATFORM(SWITCH)
 		ProtectMemoryPages(region, region_size, MEM_PROT_READ | MEM_PROT_WRITE);
 		FreeExecutableMemory(region, region_size);
 #else // !PPSSPP_PLATFORM(SWITCH)

@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include "ppsspp_config.h"
+
 #ifndef _WIN32
 #if !defined(__SWITCH__) && !defined(__WIIU__)
 #include <sys/mman.h>
@@ -27,6 +29,14 @@
 
 // Returns true if we need to avoid setting both writable and executable at the same time (W^X)
 bool PlatformIsWXExclusive();
+
+#if PPSSPP_PLATFORM(WIIU)
+// The codegen (JIT) area, when the title has one. Code is built in a shadow copy and copied in.
+bool WiiUCodegenAvailable();
+// What's left of it, in bytes.
+size_t WiiUCodegenFreeSize();
+bool WiiUCodegenCopy(void *dst, const void *src, size_t size);
+#endif
 
 #define MEM_PROT_READ  1
 #define MEM_PROT_WRITE 2
