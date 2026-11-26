@@ -88,6 +88,16 @@ static constexpr double JIT_STALL_LOG_SECONDS = 0.002;
 double g_perfRunSec = 0.0;
 double g_perfGeSec = 0.0;
 double g_perfHleSec = 0.0;
+double g_perfSleepSec = 0.0;
+#if PPSSPP_PLATFORM(WIIU)
+extern double g_perfPresentWaitSec;
+extern double g_perfOtherWaitSec;
+extern int g_perfOtherWaits;
+extern double g_perfVsyncWaitSec;
+#else
+static double g_perfPresentWaitSec, g_perfOtherWaitSec, g_perfVsyncWaitSec;
+static int g_perfOtherWaits;
+#endif
 static double perfLastTime = 0.0;
 static int perfLastFlips = 0;
 
@@ -95,7 +105,9 @@ static void LogPerfSplit(double now) {
 	if (perfLastTime == 0.0) {
 		perfLastTime = now;
 		perfLastFlips = actualFlips;
-		g_perfRunSec = g_perfGeSec = g_perfHleSec = 0.0;
+		g_perfRunSec = g_perfGeSec = g_perfHleSec = g_perfSleepSec = 0.0;
+	g_perfPresentWaitSec = g_perfOtherWaitSec = g_perfVsyncWaitSec = 0.0;
+	g_perfOtherWaits = 0;
 		return;
 	}
 	const double elapsed = now - perfLastTime;
@@ -107,9 +119,14 @@ static void LogPerfSplit(double now) {
 	NOTICE_LOG(Log::JIT, "Perf: %d flips in %0.2f s (%0.1f fps). Per flip ms: total %0.1f, CPU loop %0.1f (emulated code+timing %0.1f, HLE %0.1f of which GE %0.1f), outside loop %0.1f",
 		flips, elapsed, flips / elapsed, elapsed * perFlip, g_perfRunSec * perFlip, cpuOnly * perFlip,
 		g_perfHleSec * perFlip, g_perfGeSec * perFlip, (elapsed - g_perfRunSec) * perFlip);
+	NOTICE_LOG(Log::JIT, "Perf: per flip ms: GPU wait at present %0.1f, other GPU waits %0.1f (%0.1f per flip), vsync wait %0.1f, pacing sleep %0.1f",
+		g_perfPresentWaitSec * perFlip, g_perfOtherWaitSec * perFlip, flips > 0 ? (double)g_perfOtherWaits / flips : 0.0,
+		g_perfVsyncWaitSec * perFlip, g_perfSleepSec * perFlip);
 	perfLastTime = now;
 	perfLastFlips = actualFlips;
-	g_perfRunSec = g_perfGeSec = g_perfHleSec = 0.0;
+	g_perfRunSec = g_perfGeSec = g_perfHleSec = g_perfSleepSec = 0.0;
+	g_perfPresentWaitSec = g_perfOtherWaitSec = g_perfVsyncWaitSec = 0.0;
+	g_perfOtherWaits = 0;
 }
 
 static double CheckJitStall(double now) {

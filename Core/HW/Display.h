@@ -22,6 +22,8 @@
 extern double g_perfRunSec;
 extern double g_perfGeSec;
 extern double g_perfHleSec;
+// Time sleeping for frame pacing.
+extern double g_perfSleepSec;
 
 #include <cstdint>
 #include <functional>

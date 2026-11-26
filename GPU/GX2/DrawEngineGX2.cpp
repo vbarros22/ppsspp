@@ -13,6 +13,7 @@
 #include <gx2/shaders.h>
 #include <gx2/utils.h>
 
+#include "Common/TimeUtil.h"
 #include "Common/GPU/GX2/GX2Native.h"
 #include "Common/Log.h"
 #include "Common/Profiler/Profiler.h"
@@ -131,7 +132,14 @@ void DrawEngineGX2::ClearFetchShaders(bool waitForGPU) {
 	if (fetchShaders_.empty())
 		return;
 	if (waitForGPU)
-		GX2DrawDone();  // The GPU may still be reading them.
+		{
+			extern double g_perfOtherWaitSec;
+			extern int g_perfOtherWaits;
+			const double waitStart = time_now_d();
+			GX2DrawDone();  // The GPU may still be reading them.
+			g_perfOtherWaitSec += time_now_d() - waitStart;
+			g_perfOtherWaits++;
+		}
 	for (auto &[_, f] : fetchShaders_)
 		MEMFreeToDefaultHeap(f.program);
 	fetchShaders_.clear();

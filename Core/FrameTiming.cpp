@@ -34,6 +34,7 @@
 #include "Core/HW/Display.h"
 #include "Core/HLE/sceNet.h"
 #include "Core/FrameTiming.h"
+#include "Core/HW/Display.h"
 
 FrameTiming g_frameTiming;
 
@@ -43,7 +44,9 @@ constexpr double g_MaxSleepTime = 0.5;  // 500ms.
 void WaitUntil(double now, double timestamp, const char *reason) {
 #if 1
 	// Use precise timing.
+	const double sleepStart = time_now_d();
 	sleep_precise(std::min(timestamp - now, g_MaxSleepTime), reason);
+	g_perfSleepSec += time_now_d() - sleepStart;
 #else
 
 #if PPSSPP_PLATFORM(WINDOWS)

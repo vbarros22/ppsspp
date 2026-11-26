@@ -58,6 +58,18 @@
 
 // Diagnostics: how many more draws to log (set by the frame dump button).
 int g_gx2FlushLog = 0;
+// Frame time spent waiting on the GPU (seconds), read and cleared by the perf log in Display.cpp.
+double g_perfPresentWaitSec = 0.0;
+double g_perfOtherWaitSec = 0.0;
+int g_perfOtherWaits = 0;
+double g_perfVsyncWaitSec = 0.0;
+
+static void TimedDrawDone() {
+	const double start = time_now_d();
+	GX2DrawDone();
+	g_perfOtherWaitSec += time_now_d() - start;
+	g_perfOtherWaits++;
+}
 
 namespace Draw {
 
@@ -259,7 +271,7 @@ public:
 		size_t start = (pos_ + align - 1) & ~(align - 1);
 		if (start + size > size_) {
 			_assert_msg_(size <= size_, "GX2 scratch allocation too large: %u", (unsigned)size);
-			GX2DrawDone();  // Everything queued so far is done with the old contents.
+			TimedDrawDone();  // Everything queued so far is done with the old contents.
 			FlushDeferredFrees();
 			start = 0;
 			generation_++;
@@ -413,7 +425,7 @@ public:
 		void *old = tex.surface.image;
 		void *fresh = AllocGPU(tex.surface.imageSize, tex.surface.alignment);
 		if (!fresh) {
-			GX2DrawDone();
+			TimedDrawDone();
 			return;
 		}
 		if (keepContents && old)
@@ -942,7 +954,7 @@ void GX2DrawContext::UpdateBuffer(Buffer *buffer, const uint8_t *data, size_t of
 	if (!buf || !buf->data || offset + size > buf->size)
 		return;
 	// Simple and safe: let the GPU finish with the old contents.
-	GX2DrawDone();
+	TimedDrawDone();
 	memcpy(buf->data + offset, data, size);
 	GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_CPU | GX2_INVALIDATE_MODE_ATTRIBUTE_BUFFER | GX2_INVALIDATE_MODE_UNIFORM_BLOCK), buf->data + offset, (uint32_t)size);
 }
@@ -1309,6 +1321,7 @@ void GX2DrawContext::BeginFrame(DebugFlags debugFlags) {
 	frameTimeData.frameBegin = frameTimeData.afterFenceWait;
 
 	// Wait until the last swap has been shown (vsync), at most ~10 refreshes.
+	const double vsyncWaitStart = time_now_d();
 	for (int i = 0; i < 10; i++) {
 		uint32_t swapCount, flipCount;
 		OSTime lastFlip, lastVsync;
@@ -1317,6 +1330,7 @@ void GX2DrawContext::BeginFrame(DebugFlags debugFlags) {
 			break;
 		GX2WaitForVsync();
 	}
+	g_perfVsyncWaitSec += time_now_d() - vsyncWaitStart;
 
 	// The previous frame finished on the GPU in Present, so the scratch memory is free.
 	scratch_.Reset();
@@ -1340,7 +1354,9 @@ void GX2DrawContext::Present(PresentMode presentMode) {
 	GX2CopyColorBufferToScanBuffer(backColor_, GX2_SCAN_TARGET_DRC);
 	GX2SwapScanBuffers();
 	GX2Flush();
+	const double presentWaitStart = time_now_d();
 	GX2DrawDone();  // Frees this frame's scratch memory for the next one.
+	g_perfPresentWaitSec += time_now_d() - presentWaitStart;
 	FlushDeferredFrees();
 	GX2SetTVEnable(TRUE);
 	GX2SetDRCEnable(TRUE);
