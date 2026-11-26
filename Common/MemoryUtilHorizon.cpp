@@ -39,11 +39,24 @@
 
 #if PPSSPP_PLATFORM(WIIU)
 #include <coreinit/codegen.h>
+#include <coreinit/cache.h>
+#include <coreinit/core.h>
 
 static uint8_t *g_codegenBase = nullptr;
 static uint32_t g_codegenSize = 0;
 static uint32_t g_codegenUsed = 0;
 static bool g_codegenQueried = false;
+// 0: none works, 1: OSCodegenCopy, 2: switch the area to RW, memcpy, switch back.
+static int g_codegenMethod = 0;
+static char g_codegenReport[512];
+
+static bool CopyBySwitching(void *dst, const void *src, size_t size) {
+	if (!OSSwitchSecCodeGenMode(CODEGEN_RW_))
+		return false;
+	memcpy(dst, src, size);
+	DCFlushRange(dst, size);
+	return OSSwitchSecCodeGenMode(CODEGEN_R_X) != FALSE;
+}
 
 static void QueryCodegen() {
 	if (g_codegenQueried)
@@ -54,14 +67,36 @@ static void QueryCodegen() {
 	OSGetCodegenVirtAddrRange(&addr, &size);
 	g_codegenBase = (uint8_t *)addr;
 	g_codegenSize = addr ? size : 0;
-	NOTICE_LOG(Log::JIT, "Wii U codegen area: %p, %u bytes (core %u, mode %u, sec mode %u)", addr, size,
-		OSGetCodegenCore(), OSGetCodegenMode(), OSGetSecCodeGenMode());
+
+	bool copyOk = false, switchOk = false;
+	if (g_codegenSize >= 4096) {
+		// Try both ways of writing it, at the end of the area, and read it back.
+		uint32_t *probe = (uint32_t *)(g_codegenBase + g_codegenSize - 8);
+		static uint32_t pattern[2] __attribute__((aligned(32))) = { 0x38600000 | 42, 0x4E800020 };  // li r3,42; blr
+		copyOk = OSCodegenCopy(probe, pattern, sizeof(pattern)) && probe[0] == pattern[0];
+		if (!copyOk) {
+			pattern[0] = 0x38600000 | 43;
+			switchOk = CopyBySwitching(probe, pattern, sizeof(pattern)) && probe[0] == pattern[0];
+		}
+		g_codegenMethod = copyOk ? 1 : (switchOk ? 2 : 0);
+	}
+
+	snprintf(g_codegenReport, sizeof(g_codegenReport),
+		"Wii U codegen area: %p, %u bytes; codegen core %u, this core %u; mode %u, sec mode %u; OSCodegenCopy %s, switch mode %s",
+		addr, size, OSGetCodegenCore(), OSGetCoreId(), OSGetCodegenMode(), OSGetSecCodeGenMode(),
+		copyOk ? "ok" : "failed", copyOk ? "not tried" : (switchOk ? "ok" : "failed"));
+	NOTICE_LOG(Log::JIT, "%s", g_codegenReport);
+}
+
+void WiiUCodegenLogReport() {
+	QueryCodegen();
+	NOTICE_LOG(Log::JIT, "%s (now on core %u)", g_codegenReport, OSGetCoreId());
 }
 
 bool WiiUCodegenAvailable() {
 	QueryCodegen();
-	// Enough for a useful code space.
-	return g_codegenSize >= 2 * 1024 * 1024;
+	// Enough for a useful code space, and a way to write it.
+	return g_codegenSize >= 2 * 1024 * 1024 && g_codegenMethod != 0;
 }
 
 size_t WiiUCodegenFreeSize() {
@@ -71,11 +106,11 @@ size_t WiiUCodegenFreeSize() {
 
 bool WiiUCodegenCopy(void *dst, const void *src, size_t size) {
 	static int failures = 0;
-	BOOL ok = OSCodegenCopy(dst, (void *)src, size);
+	bool ok = g_codegenMethod == 2 ? CopyBySwitching(dst, src, size) : OSCodegenCopy(dst, (void *)src, size) != FALSE;
 	if (!ok && failures++ < 10) {
-		ERROR_LOG(Log::JIT, "OSCodegenCopy(%p, %p, %u) failed", dst, src, (uint32_t)size);
+		ERROR_LOG(Log::JIT, "Codegen copy (method %d) to %p, %u bytes failed, on core %u", g_codegenMethod, dst, (uint32_t)size, OSGetCoreId());
 	}
-	return ok != FALSE;
+	return ok;
 }
 
 // Hands out the codegen area. There's only one JIT, so this doesn't need to free anything.

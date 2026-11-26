@@ -33,6 +33,8 @@ bool PlatformIsWXExclusive();
 #if PPSSPP_PLATFORM(WIIU)
 // The codegen (JIT) area, when the title has one. Code is built in a shadow copy and copied in.
 bool WiiUCodegenAvailable();
+// Logs what the codegen probe found (it runs before the log file is open).
+void WiiUCodegenLogReport();
 // What's left of it, in bytes.
 size_t WiiUCodegenFreeSize();
 bool WiiUCodegenCopy(void *dst, const void *src, size_t size);

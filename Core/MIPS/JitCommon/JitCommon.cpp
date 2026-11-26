@@ -108,6 +108,7 @@ namespace MIPSComp {
 #elif PPSSPP_ARCH(LOONGARCH64)
 		return new MIPSComp::LoongArch64Jit(mipsState);
 #elif PPSSPP_ARCH(POWERPC) && PPSSPP_PLATFORM(WIIU)
+		WiiUCodegenLogReport();
 		if (WiiUCodegenAvailable())
 			return new MIPSComp::PpcJit(mipsState);
 		return new MIPSComp::IRInterpreterJit(mipsState);
