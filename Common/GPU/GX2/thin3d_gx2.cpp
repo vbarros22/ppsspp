@@ -953,8 +953,21 @@ void GX2DrawContext::UpdateBuffer(Buffer *buffer, const uint8_t *data, size_t of
 	GX2Buffer *buf = (GX2Buffer *)buffer;
 	if (!buf || !buf->data || offset + size > buf->size)
 		return;
-	// Simple and safe: let the GPU finish with the old contents.
-	TimedDrawDone();
+	if (offset == 0 && (size == buf->size || (flags & UPDATE_DISCARD))) {
+		// Queued draws may still read the old contents, so give the buffer new memory rather than
+		// waiting for the GPU (this used to stall every frame, at presentation). The old memory is
+		// freed once the GPU is done with the frame.
+		uint8_t *fresh = (uint8_t *)AllocGPU(buf->size, 256);
+		if (fresh) {
+			FreeGPU(buf->data);
+			buf->data = fresh;
+		} else {
+			TimedDrawDone();
+		}
+	} else {
+		// Part of the buffer, keeping the rest: let the GPU finish with the old contents.
+		TimedDrawDone();
+	}
 	memcpy(buf->data + offset, data, size);
 	GX2Invalidate((GX2InvalidateMode)(GX2_INVALIDATE_MODE_CPU | GX2_INVALIDATE_MODE_ATTRIBUTE_BUFFER | GX2_INVALIDATE_MODE_UNIFORM_BLOCK), buf->data + offset, (uint32_t)size);
 }

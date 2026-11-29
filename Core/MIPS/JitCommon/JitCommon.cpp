@@ -109,8 +109,10 @@ namespace MIPSComp {
 		return new MIPSComp::LoongArch64Jit(mipsState);
 #elif PPSSPP_ARCH(POWERPC) && PPSSPP_PLATFORM(WIIU)
 		WiiUCodegenLogReport();
-		if (WiiUCodegenAvailable())
+		if (WiiUCodegenAvailable()) {
+			WiiUCodegenPinThread();
 			return new MIPSComp::PpcJit(mipsState);
+		}
 		return new MIPSComp::IRInterpreterJit(mipsState);
 #else
 		// No native JIT for this architecture.

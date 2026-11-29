@@ -41,6 +41,8 @@
 #include <coreinit/codegen.h>
 #include <coreinit/cache.h>
 #include <coreinit/core.h>
+#include <coreinit/interrupts.h>
+#include <coreinit/thread.h>
 
 static uint8_t *g_codegenBase = nullptr;
 static uint32_t g_codegenSize = 0;
@@ -51,11 +53,16 @@ static int g_codegenMethod = 0;
 static char g_codegenReport[512];
 
 static bool CopyBySwitching(void *dst, const void *src, size_t size) {
-	if (!OSSwitchSecCodeGenMode(CODEGEN_RW_))
-		return false;
-	memcpy(dst, src, size);
-	DCFlushRange(dst, size);
-	return OSSwitchSecCodeGenMode(CODEGEN_R_X) != FALSE;
+	// The mode may be per core: don't let the thread move to another core in the middle.
+	int irq = OSDisableInterrupts();
+	bool ok = false;
+	if (OSSwitchSecCodeGenMode(CODEGEN_RW_)) {
+		memcpy(dst, src, size);
+		DCFlushRange(dst, size);
+		ok = OSSwitchSecCodeGenMode(CODEGEN_R_X) != FALSE;
+	}
+	OSRestoreInterrupts(irq);
+	return ok;
 }
 
 static void QueryCodegen() {
@@ -86,6 +93,17 @@ static void QueryCodegen() {
 		addr, size, OSGetCodegenCore(), OSGetCoreId(), OSGetCodegenMode(), OSGetSecCodeGenMode(),
 		copyOk ? "ok" : "failed", copyOk ? "not tried" : (switchOk ? "ok" : "failed"));
 	NOTICE_LOG(Log::JIT, "%s", g_codegenReport);
+}
+
+void WiiUCodegenPinThread() {
+	// Keep the thread that writes and runs the JIT code on the codegen core.
+	const uint32_t core = OSGetCodegenCore();
+	const uint32_t before = OSGetCoreId();
+	if (core <= 2) {
+		OSSetThreadAffinity(OSGetCurrentThread(), (OSThreadAttributes)(1 << core));
+		OSYieldThread();
+	}
+	NOTICE_LOG(Log::JIT, "JIT thread pinned to core %u (was on %u, now on %u)", core, before, OSGetCoreId());
 }
 
 void WiiUCodegenLogReport() {

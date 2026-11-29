@@ -112,6 +112,7 @@ void PpcJitBackend::GenerateFixedCode(MIPSState *mipsState) {
 	const u8 *start = AlignCodePage();
 	BeginWrite(GetMemoryProtectPageSize());
 
+	NOTICE_LOG(Log::JIT, "PPC JIT: generating fixed code");
 	hooks_.enterDispatcher = (IRNativeFuncNoArg)AlignCode16();
 
 	// Prologue: a frame with LR saved in the caller's frame, as the ABI wants, and r14-r31.
@@ -204,6 +205,7 @@ void PpcJitBackend::GenerateFixedCode(MIPSState *mipsState) {
 	// Don't forget to zap the instruction cache! This must stay at the end of this function.
 	FlushIcache();
 	EndWrite();
+	NOTICE_LOG(Log::JIT, "PPC JIT: fixed code ready, %d bytes", jitStartOffset_);
 }
 
 void PpcJitBackend::GetFixedCodeLabels(std::vector<IRNativeFixedCodeLabel> &labels) const {

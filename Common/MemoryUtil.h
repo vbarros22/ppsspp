@@ -35,6 +35,8 @@ bool PlatformIsWXExclusive();
 bool WiiUCodegenAvailable();
 // Logs what the codegen probe found (it runs before the log file is open).
 void WiiUCodegenLogReport();
+// Moves the calling thread to the codegen core, for good.
+void WiiUCodegenPinThread();
 // What's left of it, in bytes.
 size_t WiiUCodegenFreeSize();
 bool WiiUCodegenCopy(void *dst, const void *src, size_t size);
