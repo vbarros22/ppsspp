@@ -591,6 +591,15 @@ static constexpr ConfigSetting cpuSettings[] = {
 		.Label(I18NCat::SYSTEM, "PSP system clock speed").Range(0, 1000).Units("MHz").ZeroLabel("Auto"),
 };
 
+static bool DefaultSmart2DTexFiltering() {
+	// Wii U renders at 2x by default, where bilinear 2D (fonts) bleeds from the next glyph.
+#if PPSSPP_PLATFORM(WIIU)
+	return true;
+#else
+	return false;
+#endif
+}
+
 static int DefaultInternalResolution() {
 	// Auto on Windows and Linux, 2x on large screens and iOS, 1x elsewhere.
 #if PPSSPP_PLATFORM(ANDROID)
@@ -981,7 +990,7 @@ static constexpr ConfigSetting graphicsSettings[] = {
 		.Label(I18NCat::GRAPHICS, "Hardware Transform"),
 	ConfigSetting("TextureFiltering", SETTING(g_Config, iTexFiltering), 1, CfgFlag::PER_GAME | CfgFlag::REPORT)
 		.Label(I18NCat::GRAPHICS, "Texture Filter").Choices(texFilteringNames, 1),
-	ConfigSetting("Smart2DTexFiltering", SETTING(g_Config, bSmart2DTexFiltering), false, CfgFlag::PER_GAME | CfgFlag::REPORT)
+	ConfigSetting("Smart2DTexFiltering", SETTING(g_Config, bSmart2DTexFiltering), &DefaultSmart2DTexFiltering, CfgFlag::PER_GAME | CfgFlag::REPORT)
 		.Label(I18NCat::GRAPHICS, "Smart 2D texture filtering"),
 	ConfigSetting("InternalResolution", SETTING(g_Config, iInternalResolution), &DefaultInternalResolution, CfgFlag::PER_GAME | CfgFlag::REPORT)
 		.Label(I18NCat::GRAPHICS, "Rendering Resolution").Choices(internalResolutionNames).OnChanged(&OnInternalResolutionChanged),

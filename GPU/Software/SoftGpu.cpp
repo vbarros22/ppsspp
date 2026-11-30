@@ -1013,7 +1013,7 @@ void SoftGPU::Execute_Prim(u32 op, u32 diff) {
 		}
 	}
 #endif
-	if (!PPSSPP_PLATFORM(WIIU) && getenv("PPSSPP_PRIMLOG")) {
+	if (getenv("PPSSPP_PRIMLOG")) {
 		u32 va = gstate_c.vertexAddr;
 		fprintf(stderr, "PRIM %d n=%d vt=%06x thr=%d va=%08x tex=%d %08x fmt=%d bw=%d ab=%d %08x st=%d %06x zt=%d %d zw=%d at=%d %06x ct=%d clr=%d fb=%08x sc=%d,%d-%d,%d v0=%08x %08x %08x %08x\n",
 			(int)((op >> 16) & 7), (int)(op & 0xFFFF), gstate.vertType & 0xFFFFFF, gstate.isModeThrough(), va,
