@@ -975,6 +975,9 @@ void GX2DrawContext::UpdateBuffer(Buffer *buffer, const uint8_t *data, size_t of
 		// freed once the GPU is done with the frame.
 		uint8_t *fresh = (uint8_t *)AllocGPU(buf->size, 256);
 		if (fresh) {
+			// Keep what's past the update: callers update parts of a buffer separately.
+			if (size < buf->size)
+				memcpy(fresh + size, buf->data + size, buf->size - size);
 			FreeGPU(buf->data);
 			buf->data = fresh;
 		} else {
@@ -1386,6 +1389,18 @@ void GX2DrawContext::EndFrame() {
 
 void GX2DrawContext::Present(PresentMode presentMode) {
 	frameTimeHistory_[frameCount_].queuePresent = time_now_d();
+	// Don't copy into the scan buffers while the last swap still waits for its flip: the copy could
+	// land in the picture being shown. The CPU only waits here, after building the whole frame.
+	const double flipWaitStart = time_now_d();
+	for (int i = 0; i < 10; i++) {
+		uint32_t swapCount, flipCount;
+		OSTime lastFlip, lastVsync;
+		GX2GetSwapStatus(&swapCount, &flipCount, &lastFlip, &lastVsync);
+		if (flipCount >= swapCount)
+			break;
+		GX2WaitForVsync();
+	}
+	g_perfVsyncWaitSec += time_now_d() - flipWaitStart;
 	// The backbuffer is the TV-sized buffer. The GamePad gets the same picture, scaled.
 	GX2CopyColorBufferToScanBuffer(backColor_, GX2_SCAN_TARGET_TV);
 	GX2CopyColorBufferToScanBuffer(backColor_, GX2_SCAN_TARGET_DRC);
