@@ -601,7 +601,8 @@ static int DefaultInternalResolution() {
 	int scale = longestDisplaySide >= 1000 ? 2 : 1;
 	INFO_LOG(Log::Config, "Longest display side: %d pixels. Choosing scale %d", longestDisplaySide, scale);
 	return scale;
-#elif PPSSPP_PLATFORM(IOS)
+#elif PPSSPP_PLATFORM(IOS) || PPSSPP_PLATFORM(WIIU)
+	// Wii U: Auto picks 4x at 1080p, more than its GPU keeps up with.
 	return 2;
 #else
 	return 0;

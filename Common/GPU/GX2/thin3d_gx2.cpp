@@ -98,11 +98,21 @@ static void FreeGPU(void *p) {
 		MEMFreeToDefaultHeap(p);
 }
 
-// Only after GX2DrawDone.
-static void FlushDeferredFrees() {
-	for (void *p : g_deferredFrees)
+// Frees queued by each of the two frames that can be in flight, released once the GPU has
+// finished that frame (see BeginFrame/Present).
+static std::vector<void *> g_frameFrees[2];
+
+static void FreeList(std::vector<void *> &list) {
+	for (void *p : list)
 		MEMFreeToDefaultHeap(p);
-	g_deferredFrees.clear();
+	list.clear();
+}
+
+// Only after GX2DrawDone: everything queued is done, whichever frame it came from.
+static void FlushDeferredFrees() {
+	FreeList(g_deferredFrees);
+	FreeList(g_frameFrees[0]);
+	FreeList(g_frameFrees[1]);
 }
 
 static GX2CompareFunction ToGX2(Comparison c) {
@@ -254,10 +264,11 @@ static bool AttribFormatToGX2(DataFormat fmt, GX2AttribFormat *out, uint32_t *ma
 
 // --- Per-frame scratch memory for uniforms and DrawUP data ---
 //
-// The frontend waits for the GPU at the end of each frame (GX2DrawDone in Present), so it
-// can simply start over every frame. If a frame needs more, wait for the GPU and wrap.
+// There's one ring per frame in flight. A frame starts its ring over once the GPU is done with the
+// frame that used it two frames ago. If a frame needs more, wait for the GPU and wrap.
 class GX2ScratchRing {
 public:
+	GX2ScratchRing(const GX2ScratchRing &) = delete;
 	explicit GX2ScratchRing(size_t size) : size_(size) {
 		base_ = (uint8_t *)AllocGPU(size, 256);
 	}
@@ -713,8 +724,9 @@ public:
 	}
 
 	// GX2NativeContext
-	uint8_t *AllocScratch(size_t size, size_t align) override { return scratch_.Alloc(size, align); }
-	uint32_t ScratchGeneration() const override { return scratch_.Generation(); }
+	uint8_t *AllocScratch(size_t size, size_t align) override { return scratch_[slot_].Alloc(size, align); }
+	// Which ring, and how many times it was started over.
+	uint32_t ScratchGeneration() const override { return (scratch_[slot_].Generation() << 1) | (uint32_t)slot_; }
 	const GX2Texture *BoundTexture(int slot) const override { return slot >= 0 && slot < (int)MAX_TEXTURE_SLOTS ? boundTextures_[slot] : nullptr; }
 	const GX2Sampler *BoundSampler(int slot) const override { return slot >= 0 && slot < (int)MAX_TEXTURE_SLOTS ? boundSamplers_[slot] : nullptr; }
 	bool TargetHasDepth() const override { return curFB_ ? curFB_->HasDepthStencil() : backDepth_ != nullptr; }
@@ -741,7 +753,11 @@ private:
 	GX2ColorBuffer *backColor_;
 	GX2DepthBuffer *backDepth_;
 	GX2ContextState *context_ = nullptr;
-	GX2ScratchRing scratch_{ 16 * 1024 * 1024 };
+	// The CPU builds a frame while the GPU draws the previous one, so per-frame memory is doubled.
+	GX2ScratchRing scratch_[2]{ GX2ScratchRing{ 12 * 1024 * 1024 }, GX2ScratchRing{ 12 * 1024 * 1024 } };
+	int slot_ = 0;
+	// The GPU timestamp of each slot's last frame, 0 when nothing is pending.
+	OSTime slotTimeStamp_[2]{};
 
 	GX2FramebufferObject *curFB_ = nullptr;
 	GX2Pipeline *curPipeline_ = nullptr;
@@ -976,7 +992,7 @@ void GX2DrawContext::UpdateTextureLevels(Texture *texture, const uint8_t **data,
 	GX2TextureObject *tex = (GX2TextureObject *)texture;
 	if (!tex)
 		return;
-	if (tex->lastUsedFrame == frameCount_) {
+	if (tex->lastUsedFrame >= 0 && tex->lastUsedFrame + 1 >= frameCount_) {
 		// Queued draws still read the old contents: give the texture new memory instead of waiting.
 		tex->Rename(false);
 	}
@@ -987,7 +1003,7 @@ void GX2DrawContext::UpdateTextureRegions(Texture *texture, int level, const Tex
 	GX2TextureObject *tex = (GX2TextureObject *)texture;
 	if (!tex || level != 0)
 		return;
-	if (tex->lastUsedFrame == frameCount_)
+	if (tex->lastUsedFrame >= 0 && tex->lastUsedFrame + 1 >= frameCount_)
 		tex->Rename(true);
 	for (int i = 0; i < numRegions; i++)
 		tex->UploadRegion(regions[i]);
@@ -1132,7 +1148,7 @@ void GX2DrawContext::BindIndexBuffer(Buffer *indexBuffer, int offset) {
 void GX2DrawContext::UpdateDynamicUniformBuffer(const void *ub, size_t size) {
 	// GX2 wants uniform blocks little-endian: swap every 32-bit word (all our uniforms are 32-bit).
 	size_t padded = (size + 15) & ~15;
-	uint32_t *dst = (uint32_t *)scratch_.Alloc(padded, GX2_UNIFORM_BLOCK_ALIGNMENT);
+	uint32_t *dst = (uint32_t *)scratch_[slot_].Alloc(padded, GX2_UNIFORM_BLOCK_ALIGNMENT);
 	const uint32_t *src = (const uint32_t *)ub;
 	for (size_t i = 0; i < size / 4; i++)
 		dst[i] = __builtin_bswap32(src[i]);
@@ -1237,7 +1253,7 @@ void GX2DrawContext::DrawUP(const void *vdata, int vertexCount) {
 	if (!curPipeline_ || vertexCount <= 0)
 		return;
 	size_t size = (size_t)vertexCount * curPipeline_->stride;
-	uint8_t *dst = scratch_.Alloc(size, GX2_VERTEX_BUFFER_ALIGNMENT);
+	uint8_t *dst = scratch_[slot_].Alloc(size, GX2_VERTEX_BUFFER_ALIGNMENT);
 	memcpy(dst, vdata, size);
 	GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, dst, (uint32_t)size);
 	ApplyDrawState();
@@ -1249,11 +1265,11 @@ void GX2DrawContext::DrawIndexedUP(const void *vdata, int vertexCount, const voi
 	if (!curPipeline_ || vertexCount <= 0 || indexCount <= 0)
 		return;
 	size_t vsize = (size_t)vertexCount * curPipeline_->stride;
-	uint8_t *v = scratch_.Alloc(vsize, GX2_VERTEX_BUFFER_ALIGNMENT);
+	uint8_t *v = scratch_[slot_].Alloc(vsize, GX2_VERTEX_BUFFER_ALIGNMENT);
 	memcpy(v, vdata, vsize);
 	GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, v, (uint32_t)vsize);
 	size_t isize = (size_t)indexCount * sizeof(uint16_t);
-	uint8_t *ind = scratch_.Alloc(isize, 64);
+	uint8_t *ind = scratch_[slot_].Alloc(isize, 64);
 	memcpy(ind, idata, isize);
 	GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, ind, (uint32_t)isize);
 	ApplyDrawState();
@@ -1268,11 +1284,11 @@ void GX2DrawContext::DrawIndexedClippedBatchUP(const void *vdata, int vertexCoun
 	if (!curPipeline_)
 		return;
 	size_t vsize = (size_t)vertexCount * curPipeline_->stride;
-	uint8_t *v = scratch_.Alloc(vsize, GX2_VERTEX_BUFFER_ALIGNMENT);
+	uint8_t *v = scratch_[slot_].Alloc(vsize, GX2_VERTEX_BUFFER_ALIGNMENT);
 	memcpy(v, vdata, vsize);
 	GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, v, (uint32_t)vsize);
 	size_t isize = (size_t)indexCount * sizeof(uint16_t);
-	uint16_t *ind = (uint16_t *)scratch_.Alloc(isize, 64);
+	uint16_t *ind = (uint16_t *)scratch_[slot_].Alloc(isize, 64);
 	memcpy(ind, idata, isize);
 	GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, ind, (uint32_t)isize);
 	UpdateDynamicUniformBuffer(ub, ubSize);
@@ -1333,20 +1349,28 @@ void GX2DrawContext::BeginFrame(DebugFlags debugFlags) {
 	frameTimeData.afterFenceWait = time_now_d();
 	frameTimeData.frameBegin = frameTimeData.afterFenceWait;
 
-	// Wait until the last swap has been shown (vsync), at most ~10 refreshes.
+	// Let one swap wait for its flip while this frame is built, but no more (at most ~10 refreshes).
 	const double vsyncWaitStart = time_now_d();
 	for (int i = 0; i < 10; i++) {
 		uint32_t swapCount, flipCount;
 		OSTime lastFlip, lastVsync;
 		GX2GetSwapStatus(&swapCount, &flipCount, &lastFlip, &lastVsync);
-		if (flipCount >= swapCount)
+		if (flipCount + 1 >= swapCount)
 			break;
 		GX2WaitForVsync();
 	}
 	g_perfVsyncWaitSec += time_now_d() - vsyncWaitStart;
 
-	// The previous frame finished on the GPU in Present, so the scratch memory is free.
-	scratch_.Reset();
+	// This slot was last used two frames ago: wait for the GPU to finish that one, then reuse its
+	// memory. The previous frame can still be drawing.
+	if (slotTimeStamp_[slot_] != 0) {
+		const double waitStart = time_now_d();
+		GX2WaitTimeStamp(slotTimeStamp_[slot_]);
+		g_perfPresentWaitSec += time_now_d() - waitStart;
+		slotTimeStamp_[slot_] = 0;
+	}
+	FreeList(g_frameFrees[slot_]);
+	scratch_[slot_].Reset();
 	uniformData_ = nullptr;
 	GX2SetContextState(context_);
 	GX2SetShaderMode(GX2_SHADER_MODE_UNIFORM_BLOCK);
@@ -1367,10 +1391,12 @@ void GX2DrawContext::Present(PresentMode presentMode) {
 	GX2CopyColorBufferToScanBuffer(backColor_, GX2_SCAN_TARGET_DRC);
 	GX2SwapScanBuffers();
 	GX2Flush();
-	const double presentWaitStart = time_now_d();
-	GX2DrawDone();  // Frees this frame's scratch memory for the next one.
-	g_perfPresentWaitSec += time_now_d() - presentWaitStart;
-	FlushDeferredFrees();
+	// Don't wait for the GPU here: BeginFrame waits for this frame only when its slot comes around
+	// again. Objects freed during the frame go with it.
+	slotTimeStamp_[slot_] = GX2GetLastSubmittedTimeStamp();
+	g_frameFrees[slot_].insert(g_frameFrees[slot_].end(), g_deferredFrees.begin(), g_deferredFrees.end());
+	g_deferredFrees.clear();
+	slot_ ^= 1;
 	GX2SetTVEnable(TRUE);
 	GX2SetDRCEnable(TRUE);
 	GX2SetContextState(context_);
