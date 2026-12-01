@@ -13,6 +13,7 @@
 // If not, see http://www.gnu.org/licenses/
 
 #include "ppsspp_config.h"
+// #define PPC_JIT_VERIFY 1  // Diagnostic: check each native IR instruction against the interpreter.
 
 #if PPSSPP_ARCH(POWERPC)
 
@@ -202,6 +203,7 @@ void PpcJitBackend::GenerateFixedCode(MIPSState *mipsState) {
 	// Let's spare the pre-generated code from unprotect-reprotect.
 	AlignCodePage();
 	jitStartOffset_ = (int)(GetCodePtr() - start);
+	NOTICE_LOG(Log::JIT, "PPC JIT: fixed code emitted, copying %d bytes", jitStartOffset_);
 	// Don't forget to zap the instruction cache! This must stay at the end of this function.
 	FlushIcache();
 	EndWrite();
@@ -216,6 +218,110 @@ void PpcJitBackend::GetFixedCodeLabels(std::vector<IRNativeFixedCodeLabel> &labe
 	labels.push_back({ dispatcherNoCheck_, "dispatcherNoCheck", false });
 }
 
+#ifdef PPC_JIT_VERIFY
+// Diagnostic: after each natively compiled IR instruction, run it again in the IR interpreter from the
+// state before it, compare, log differences, and continue from the interpreter's result.
+alignas(16) static u8 g_verifySnap[sizeof(MIPSState)];
+alignas(16) static u8 g_verifyScratch[sizeof(MIPSState)];
+static u32 g_verifyFails[256];
+
+static void VerifySnapshot(MIPSState *mips) {
+	memcpy(g_verifySnap, (const void *)mips, sizeof(MIPSState));
+}
+
+static int VerifyRegIndex(char type, int reg) {
+	switch (type) {
+	case 'G': return reg;
+	case 'F': case 'V': case '2': return 32 + reg;
+	default: return -1;
+	}
+}
+
+static void VerifyCheck(u32 hi, u32 lo, MIPSState *mips) {
+	u64 value = ((u64)hi << 32) | lo;
+	IRInst inst[2]{};
+	memcpy(&inst[0], &value, sizeof(value));
+	inst[1].op = IROp::ExitToPC;
+	MIPSState *scratch = (MIPSState *)g_verifyScratch;
+	memcpy(g_verifyScratch, g_verifySnap, sizeof(MIPSState));
+	IRInterpret(scratch, &inst[0]);
+	u32 *want = (u32 *)&scratch->r[0];
+	u32 *got = (u32 *)&mips->r[0];
+	int first = -1, count = 0;
+	for (int i = 0; i < 256; i++) {
+		if (i == 241)  // pc
+			continue;
+		if (want[i] != got[i]) {
+			if (first < 0)
+				first = i;
+			count++;
+		}
+	}
+	if (count == 0)
+		return;
+	u32 &fails = g_verifyFails[(u8)inst[0].op];
+	if (fails++ < 6) {
+		char dis[128];
+		DisassembleIR(dis, sizeof(dis), inst[0]);
+		const u32 *before = (const u32 *)&((const MIPSState *)g_verifySnap)->r[0];
+		const IRMeta *meta = GetIRMeta(inst[0].op);
+		char ins[160] = "";
+		int pos = 0;
+		const u8 srcs[3] = { inst[0].src1, inst[0].src2, inst[0].src3 };
+		for (int k = 0; k < 3; k++) {
+			int idx = VerifyRegIndex(meta->types[k + 1], srcs[k]);
+			if (idx >= 0 && idx < 256) {
+				int lanes = meta->types[k + 1] == 'V' ? 4 : 1;
+				for (int l = 0; l < lanes && idx + l < 256 && pos < 140; l++)
+					pos += snprintf(ins + pos, sizeof(ins) - pos, " %08x", before[idx + l]);
+				pos += snprintf(ins + pos, sizeof(ins) - pos, " |");
+			}
+		}
+		ERROR_LOG(Log::JIT, "JIT verify: %s: %d words differ, first r[%d] native %08x interp %08x (next: %08x/%08x) inputs:%s",
+			dis, count, first, got[first], want[first], first + 1 < 256 ? got[first + 1] : 0, first + 1 < 256 ? want[first + 1] : 0, ins);
+	}
+	// Carry on as the interpreter would.
+	memcpy(got, want, 256 * 4);
+	mips->pc = ((const MIPSState *)g_verifySnap)->pc;
+}
+
+static bool VerifyWanted(const IRInst &inst) {
+	const IRMeta *meta = GetIRMeta(inst.op);
+	if (!meta || (meta->flags & (IRFLAG_EXIT | IRFLAG_BARRIER)) != 0)
+		return false;
+	switch (inst.op) {
+	case IROp::Downcount: case IROp::SetPC: case IROp::SetPCConst: case IROp::Interpret:
+	case IROp::Store8: case IROp::Store16: case IROp::Store32: case IROp::StoreFloat: case IROp::StoreVec4:
+	case IROp::Store32Left: case IROp::Store32Right: case IROp::Store32Conditional:
+		return false;
+	default:
+		return true;
+	}
+}
+#endif
+
+void PpcJitBackend::CompileInst(const IRInst &inst) {
+#ifdef PPC_JIT_VERIFY
+	const bool verify = VerifyWanted(inst);
+	if (verify) {
+		MR(R3, CTXREG);
+		QuickCallFunction((const void *)&VerifySnapshot);
+	}
+	lastGeneric_ = false;
+	CompileIRInst(inst);
+	if (verify && !lastGeneric_) {
+		uint64_t value;
+		memcpy(&value, &inst, sizeof(value));
+		MOVI2R(R3, (u32)(value >> 32));
+		MOVI2R(R4, (u32)value);
+		MR(R5, CTXREG);
+		QuickCallFunction((const void *)&VerifyCheck);
+	}
+#else
+	CompileIRInst(inst);
+#endif
+}
+
 static void NoBlockExits() {
 	_assert_msg_(false, "Never exited block, invalid IR?");
 }
@@ -227,6 +333,9 @@ bool PpcJitBackend::CompileBlock(int block_num, u32 startPC, const IRInst *instr
 	size_t sizeEstimate = 64;
 	for (int i = 0; i < count; ++i)
 		sizeEstimate += 64;
+#ifdef PPC_JIT_VERIFY
+	sizeEstimate += count * 64;
+#endif
 	BeginWrite(std::min(GetSpaceLeft(), sizeEstimate));
 
 	bool wroteCheckedOffset = false;
@@ -249,7 +358,7 @@ bool PpcJitBackend::CompileBlock(int block_num, u32 startPC, const IRInst *instr
 	addresses.clear();
 	for (int i = 0; i < count; ++i) {
 		addresses.push_back(GetCodePtr());
-		CompileIRInst(instructions[i]);
+		CompileInst(instructions[i]);
 
 		// Safety check, in case we get a bunch of really large jit ops without a lot of branching.
 		if (GetSpaceLeft() < 0x1000) {
@@ -368,6 +477,7 @@ bool PpcJitBackend::DescribeCodePtr(const u8 *ptr, std::string &name) const {
 
 // The slow way: run the one instruction in the IR interpreter.
 void PpcJitBackend::CompIR_Generic(IRInst inst) {
+	lastGeneric_ = true;
 	uint64_t value;
 	memcpy(&value, &inst, sizeof(inst));
 

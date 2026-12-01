@@ -103,6 +103,8 @@ private:
 	// access off MEMBASEREG. Returns the register holding it.
 	PpcGen::PpcReg GuestAddress(PpcGen::PpcReg addrReg, s32 offset, PpcGen::PpcReg temp);
 	void WriteConstExit(uint32_t pc);
+	// One IR instruction, checked against the interpreter in diagnostic builds (PPC_JIT_VERIFY).
+	void CompileInst(const IRInst &inst);
 	void SaveDowncount();
 	void LoadDowncount();
 
@@ -116,6 +118,8 @@ private:
 
 	int jitStartOffset_ = 0;
 	int compilingBlockNum_ = -1;
+	// Set when the last IR instruction went through the interpreter (CompIR_Generic).
+	bool lastGeneric_ = false;
 	int logBlocks_ = 0;
 };
 

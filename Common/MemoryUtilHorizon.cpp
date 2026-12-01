@@ -43,6 +43,7 @@
 #include <coreinit/core.h>
 #include <coreinit/interrupts.h>
 #include <coreinit/thread.h>
+#include <coreinit/time.h>
 
 static uint8_t *g_codegenBase = nullptr;
 static uint32_t g_codegenSize = 0;
@@ -101,7 +102,13 @@ void WiiUCodegenPinThread() {
 	const uint32_t before = OSGetCoreId();
 	if (core <= 2) {
 		OSSetThreadAffinity(OSGetCurrentThread(), (OSThreadAttributes)(1 << core));
-		OSYieldThread();
+		// The affinity only applies once the thread is rescheduled, and a yield doesn't always do that
+		// (at boot the loader thread stayed on core 0, and the codegen copy then hung). Sleep until it moved.
+		for (int i = 0; i < 200 && OSGetCoreId() != core; i++) {
+			OSYieldThread();
+			if (OSGetCoreId() != core)
+				OSSleepTicks(OSMicrosecondsToTicks(500));
+		}
 	}
 	NOTICE_LOG(Log::JIT, "JIT thread pinned to core %u (was on %u, now on %u)", core, before, OSGetCoreId());
 }
@@ -123,11 +130,24 @@ size_t WiiUCodegenFreeSize() {
 }
 
 bool WiiUCodegenCopy(void *dst, const void *src, size_t size) {
+	// The codegen area can only be switched to writable on its core: anywhere else the copy hangs.
+	if (OSGetCoreId() != OSGetCodegenCore())
+		WiiUCodegenPinThread();
+	if (OSGetCoreId() != OSGetCodegenCore()) {
+		ERROR_LOG(Log::JIT, "Codegen copy: can't get onto the codegen core %u (on %u)", OSGetCodegenCore(), OSGetCoreId());
+		return false;
+	}
 	static int failures = 0;
+	static int logged = 0;
+	const bool log = logged++ < 3;
+	if (log)
+		NOTICE_LOG(Log::JIT, "Codegen copy %u bytes to %p from %p, core %u, thread %p", (uint32_t)size, dst, src, OSGetCoreId(), (void *)OSGetCurrentThread());
 	bool ok = g_codegenMethod == 2 ? CopyBySwitching(dst, src, size) : OSCodegenCopy(dst, (void *)src, size) != FALSE;
 	if (!ok && failures++ < 10) {
 		ERROR_LOG(Log::JIT, "Codegen copy (method %d) to %p, %u bytes failed, on core %u", g_codegenMethod, dst, (uint32_t)size, OSGetCoreId());
 	}
+	if (log)
+		NOTICE_LOG(Log::JIT, "Codegen copy done (%s)", ok ? "ok" : "failed");
 	return ok;
 }
 
