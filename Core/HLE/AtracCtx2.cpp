@@ -713,7 +713,7 @@ static void ComputeStreamBufferDataInfo(const SceAtracIdInfo &info, u32 *writePt
 	// This really is the core logic of sceAtrac. Initially I had it quite complicated, but boiled it
 	// all down to fairly simple logic. And then boiled it down further and fixed bugs.
 	// And then had to make it WAY complicated again to support looping... Sigh.
-	const u32 streamOff = info.curBuffer != 1 ? info.streamOff : 0;
+	const u32 streamOff = info.curBuffer != 1 ? (u32)info.streamOff : 0;
 	const int spaceUsed = ComputeSpaceUsed(info);
 	const int spaceLeftAfterStreamOff = RoundDownToMultipleWithOffset(streamOff, info.bufferByte, info.sampleSize);
 	const int streamPos = streamOff + spaceUsed;

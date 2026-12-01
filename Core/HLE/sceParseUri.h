@@ -23,17 +23,19 @@
 
 #pragma once
 
+#include "Common/Swap.h"
+
 // This used to have pragma pack, but useless as all members are naturally aligned.
 struct PSPParsedUri {
-	s32 noSlash;
-	s32 schemeAddr;
-	s32 userInfoUserNameAddr;
-	s32 userInfoPasswordAddr;
-	s32 hostAddr;
-	s32 pathAddr;
-	s32 queryAddr;
-	s32 fragmentAddr;
-	u16 port;
+	s32_le noSlash;
+	s32_le schemeAddr;
+	s32_le userInfoUserNameAddr;
+	s32_le userInfoPasswordAddr;
+	s32_le hostAddr;
+	s32_le pathAddr;
+	s32_le queryAddr;
+	s32_le fragmentAddr;
+	u16_le port;
 	u8 unknown[10]; // padding might be included here?
 };
 

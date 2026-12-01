@@ -212,7 +212,7 @@ static int sceUriParse(u32 parsedUriAreaAddr, const char *url, u32 workAreaAddr,
 		}
 
 		auto parsedUri = PSPPointer<PSPParsedUri>::Create(parsedUriAreaAddr);
-		s32 *fields[] = {
+		s32_le *fields[] = {
 			&parsedUri->schemeAddr, &parsedUri->userInfoUserNameAddr, &parsedUri->userInfoPasswordAddr,
 			&parsedUri->hostAddr, &parsedUri->pathAddr, &parsedUri->queryAddr, &parsedUri->fragmentAddr,
 		};
@@ -261,7 +261,7 @@ static int sceUriBuild(MIPSState *mips, u32 workAreaAddr, u32 workAreaSizeAddr, 
 	std::string path = getUriComponent(parsedUri->pathAddr, flags, 0x8);
 	std::string query = getUriComponent(parsedUri->queryAddr, flags, 0x40);
 	std::string fragment = getUriComponent(parsedUri->fragmentAddr, flags, 0x80);
-	int port = (flags & 0x4) != 0 ? parsedUri->port : -1;
+	int port = (flags & 0x4) != 0 ? (int)parsedUri->port : -1;
 
 	// Build the complete URI
 	std::string uri = "";

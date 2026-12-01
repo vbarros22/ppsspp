@@ -141,11 +141,12 @@ void Register_sceMpeg();
 
 // One block of the scatter-gather list sceMpegBasePESpacketCopy walks. Shared because the PMP
 // video path reads the same list back.
+// In PSP memory.
 struct SceMpegLLI {
-	u32 pSrc;
-	u32 pDst;
-	u32 Next;
-	int iSize;
+	u32_le pSrc;
+	u32_le pDst;
+	u32_le Next;
+	s32_le iSize;
 };
 
 // sceMpegBasePESpacketCopy hands the list it just walked to the PMP path, which decodes from it.
