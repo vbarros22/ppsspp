@@ -142,7 +142,7 @@ static void PollGamePad() {
 		});
 		NOTICE_LOG(Log::G3D, "WiiU: recording a frame dump");
 		extern int g_gx2FlushLog;
-		g_gx2FlushLog = 600;
+		g_gx2FlushLog = 6000;
 	}
 
 	for (const ButtonMap &b : kButtons) {

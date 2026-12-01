@@ -1,6 +1,7 @@
 // Copyright (c) 2026- PPSSPP Project.
 // Licensed under GPL 2.0 or later, see the other GPU backends.
 
+#include <map>
 #include <algorithm>
 #include <cstring>
 
@@ -553,12 +554,19 @@ void DrawEngineGX2::Flush() {
 
 		GX2FetchShader *fetch = GetFetchShader(vshader, cpuClip.fmt, false);
 		const int vSize = cpuClip.numVerts * cpuClip.fmt.stride;
-		if (g_gx2FlushLog > 0) {
+		static std::map<u32, int> loggedTypes;
+		if (g_gx2FlushLog >= 6000)
+			loggedTypes.clear();
+		if (g_gx2FlushLog > 0)
 			g_gx2FlushLog--;
+		// The first few draws of each vertex type and primitive in the window after a dump.
+		if (g_gx2FlushLog > 0 && loggedTypes[(dec_->VertexType() & 0xFFFFFF) | (prim << 24)]++ < 3) {
 			const DecVtxFormat &f = cpuClip.fmt;
 			const u8 *v0 = decoded_;
 			float px = 0, py = 0, pz = 0, tu = 0, tv = 0;
 			memcpy(&px, v0 + f.posoff, 4); memcpy(&py, v0 + f.posoff + 4, 4); memcpy(&pz, v0 + f.posoff + 8, 4);
+			NOTICE_LOG(Log::G3D, "GX2 vtype %06x prim %d verts %d (decoded %d) clip %d pos %.3f,%.3f,%.3f nrm %d uvfmt %d c0fmt %d stride %d flags %08x",
+				dec_->VertexType() & 0xFFFFFF, prim, vertexCount, cpuClip.numVerts, (int)cpuClip.active, px, py, pz, f.nrmfmt, f.uvfmt, f.c0fmt, f.stride, (u32)clipInfoFlags_);
 			if (f.uvfmt == DEC_FLOAT_2) { memcpy(&tu, v0 + f.uvoff, 4); memcpy(&tv, v0 + f.uvoff + 4, 4); }
 			u32 c0 = 0;
 			if (f.c0fmt == DEC_U8_4) memcpy(&c0, v0 + f.c0off, 4);
@@ -630,8 +638,12 @@ void DrawEngineGX2::Flush() {
 		ApplyDrawState(prim);
 		ApplyDrawStateLate(result.setStencil, result.stencilValue);
 
-		if (g_gx2FlushLog > 0) {
+		static int swLogged = 0;
+		if (g_gx2FlushLog >= 6000)
+			swLogged = 0;
+		if (g_gx2FlushLog > 0)
 			g_gx2FlushLog--;
+		if (g_gx2FlushLog > 0 && swLogged++ < 40) {
 			const TransformedVertex *tv = (const TransformedVertex *)result.drawBuffer;
 			const u16 *ix = inds;
 			char vb[256] = "";
