@@ -569,6 +569,16 @@ std::string GX2PreprocessVulkanGLSL(const char *src, size_t size) {
 	return out;
 }
 
+void GX2FixPixelShaderZOrder(GX2PixelShader *ps) {
+	// DB_SHADER_CONTROL: bit 0 Z_EXPORT_ENABLE, bits 4-5 Z_ORDER (0 = LATE_Z).
+	if (ps && (ps->regs.db_shader_control & 1)) {
+		static int logged = 0;
+		if (logged++ < 4)
+			INFO_LOG(Log::G3D, "GX2: depth-writing pixel shader, DB_SHADER_CONTROL %08x -> late Z", ps->regs.db_shader_control);
+		ps->regs.db_shader_control &= ~0x30u;
+	}
+}
+
 namespace Draw {
 
 class GX2ShaderModule : public ShaderModule {
@@ -903,6 +913,7 @@ Pipeline *GX2DrawContext::CreateGraphicsPipeline(const PipelineDesc &desc, const
 		return nullptr;
 	}
 	p->mode = mode;
+	GX2FixPixelShaderZOrder(p->ps);
 	// The CPU wrote the programs: flush them before the GPU sees them.
 	GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, p->vs->program, p->vs->size);
 	GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, p->ps->program, p->ps->size);

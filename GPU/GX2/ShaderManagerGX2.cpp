@@ -93,6 +93,7 @@ GX2FragmentShaderObj::GX2FragmentShaderObj(FShaderID id, const char *code) : id_
 		ERROR_LOG(Log::G3D, "GX2: fragment shader %s failed to compile:\n%s\n%s", id.Description().c_str(), log, src.c_str());
 		return;
 	}
+	GX2FixPixelShaderZOrder(ps);
 	GX2Invalidate(GX2_INVALIDATE_MODE_CPU_SHADER, ps->program, ps->size);
 	shader = ps;
 	baseLocation = FindUniformBlock(ps->uniformBlocks, ps->uniformBlockCount, "baseUBO");

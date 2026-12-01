@@ -13,6 +13,7 @@
 
 #include <gx2/sampler.h>
 #include <gx2/texture.h>
+#include <gx2/shaders.h>
 
 class GX2NativeContext {
 public:
@@ -37,3 +38,6 @@ public:
 // Vulkan GLSL -> the GLSL 4.50 that CafeGLSL (Mesa, OpenGL rules) accepts: drop the descriptor set
 // qualifiers, map the Vulkan-only builtins. Bindings and locations carry over unchanged.
 std::string GX2PreprocessVulkanGLSL(const char *src, size_t size);
+// Pixel shaders that write gl_FragDepth: CafeGLSL leaves Z_ORDER at EARLY_Z_THEN_LATE_Z, and Latte then still
+// tests the rasterized Z early, which with the fragment depth clamp is a placeholder (GTA LCS lost its world).
+void GX2FixPixelShaderZOrder(GX2PixelShader *ps);

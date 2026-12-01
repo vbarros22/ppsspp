@@ -481,6 +481,14 @@ void DrawEngineGX2::Flush() {
 
 	GEPrimitiveType prim = prevPrim_;
 
+	// The fragment shader depth clamp (gl_FragDepth) loses the draw on GX2: GTA LCS's world vanished. Clamp in
+	// hardware instead, by turning off Z clipping for the draw, which Latte then clamps to the viewport's depth
+	// range like D3D's DepthClipEnable = false. What that gives up is the near plane clip, as on GPUs without
+	// clip distances using hardware clamp.
+	const bool hwDepthClamp = (clipInfoFlags_ & ClipInfoFlags::DepthClampFragment) != 0;
+	clipInfoFlags_ = (ClipInfoFlags)((u32)clipInfoFlags_ & ~(u32)ClipInfoFlags::DepthClampFragment);
+	GX2SetRasterizerClipControlEx(TRUE, hwDepthClamp ? FALSE : TRUE, TRUE);
+
 	// Always use software for flat shading to fix the provoking index.
 	bool useHWTransform = CanUseHardwareTransform(prim) && gstate.getShadeMode() != GE_SHADE_FLAT;
 	if (clipInfoFlags_ & ClipInfoFlags::Valid) {
