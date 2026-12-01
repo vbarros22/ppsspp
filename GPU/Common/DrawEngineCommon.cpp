@@ -384,11 +384,30 @@ static inline const s8 *BoundingBoxVertex(const s8 *srcdata, const void *idata, 
 
 template<u32 posFmt>
 static inline Vec4F32 BoundingBoxPos(const s8 *data) {
+#if COMMON_BIG_ENDIAN
+	// Straight from PSP memory, which is little-endian. The fourth lane is never used.
+	switch (posFmt) {
+	case GE_VTYPE_POS_8BIT: return Vec4F32::LoadS8Norm(data);
+	case GE_VTYPE_POS_16BIT:
+	{
+		const s16_le *p = (const s16_le *)data;
+		const float f[4] = { p[0] * (1.0f / 32768.0f), p[1] * (1.0f / 32768.0f), p[2] * (1.0f / 32768.0f), 0.0f };
+		return Vec4F32::Load(f);
+	}
+	default:
+	{
+		const float_le *p = (const float_le *)data;
+		const float f[4] = { p[0], p[1], p[2], 0.0f };
+		return Vec4F32::Load(f);
+	}
+	}
+#else
 	switch (posFmt) {
 	case GE_VTYPE_POS_8BIT: return Vec4F32::LoadS8Norm(data);
 	case GE_VTYPE_POS_16BIT: return Vec4F32::LoadS16Norm((const s16 *)data);
 	default: return Vec4F32::Load((const float *)data);
 	}
+#endif
 }
 
 // a / b, rounded correctly (ARM32 NEON can only approximate it).

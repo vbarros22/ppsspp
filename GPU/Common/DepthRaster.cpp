@@ -2,6 +2,7 @@
 #include <cstring>
 #include <cstdint>
 
+#include "Common/Swap.h"
 #include "Common/Math/CrossSIMD.h"
 #include "GPU/Common/DepthRaster.h"
 #include "GPU/Math3D.h"
@@ -286,13 +287,24 @@ void DecodeAndTransformForDepthRaster(float *dest, const float *worldviewproj, c
 	switch (vertTypeID & GE_VTYPE_POS_MASK) {
 	case GE_VTYPE_POS_FLOAT:
 		for (int i = 0; i < count; i++) {
+#if COMMON_BIG_ENDIAN
+			// PSP memory is little-endian.
+			const float_le *p = (const float_le *)(startPtr + i * vertexStride + offset);
+			const float data[4] = { p[0], p[1], p[2], 0.0f };
+#else
 			const float *data = (const float *)(startPtr + i * vertexStride + offset);
+#endif
 			Vec4F32::Load(data).AsVec3ByMatrix44(mat).Store(dest + i * 4);
 		}
 		break;
 	case GE_VTYPE_POS_16BIT:
 		for (int i = 0; i < count; i++) {
+#if COMMON_BIG_ENDIAN
+			const s16_le *p = ((const s16_le *)((const s8 *)startPtr + i * vertexStride + offset));
+			const s16 data[4] = { p[0], p[1], p[2], 0 };
+#else
 			const s16 *data = ((const s16 *)((const s8 *)startPtr + i * vertexStride + offset));
+#endif
 			Vec4F32::LoadConvertS16(data).Mul(1.0f / 32768.f).AsVec3ByMatrix44(mat).Store(dest + i * 4);
 		}
 		break;
