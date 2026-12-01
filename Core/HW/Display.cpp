@@ -101,6 +101,12 @@ static int g_perfOtherWaits;
 static double perfLastTime = 0.0;
 static int perfLastFlips = 0;
 
+#if PPSSPP_ARCH(POWERPC)
+namespace MIPSComp {
+void LogGenericIRStats();
+}
+#endif
+
 static void LogPerfSplit(double now) {
 	if (perfLastTime == 0.0) {
 		perfLastTime = now;
@@ -122,6 +128,9 @@ static void LogPerfSplit(double now) {
 	NOTICE_LOG(Log::JIT, "Perf: per flip ms: GPU wait at present %0.1f, other GPU waits %0.1f (%0.1f per flip), vsync wait %0.1f, pacing sleep %0.1f",
 		g_perfPresentWaitSec * perFlip, g_perfOtherWaitSec * perFlip, flips > 0 ? (double)g_perfOtherWaits / flips : 0.0,
 		g_perfVsyncWaitSec * perFlip, g_perfSleepSec * perFlip);
+#if PPSSPP_ARCH(POWERPC)
+	MIPSComp::LogGenericIRStats();
+#endif
 	perfLastTime = now;
 	perfLastFlips = actualFlips;
 	g_perfRunSec = g_perfGeSec = g_perfHleSec = g_perfSleepSec = 0.0;

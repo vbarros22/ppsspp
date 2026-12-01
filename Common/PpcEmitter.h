@@ -120,6 +120,11 @@ public:
 	void MULLW(PpcReg rd, PpcReg ra, PpcReg rb) { XOForm(rd, ra, rb, 235); }
 	void MULHW(PpcReg rd, PpcReg ra, PpcReg rb) { XOForm(rd, ra, rb, 75); }
 	void MULHWU(PpcReg rd, PpcReg ra, PpcReg rb) { XOForm(rd, ra, rb, 11); }
+	// Carrying adds and subtracts, for 64-bit HI:LO.
+	void ADDC(PpcReg rd, PpcReg ra, PpcReg rb) { XOForm(rd, ra, rb, 10); }
+	void ADDE(PpcReg rd, PpcReg ra, PpcReg rb) { XOForm(rd, ra, rb, 138); }
+	void SUBFC(PpcReg rd, PpcReg ra, PpcReg rb) { XOForm(rd, ra, rb, 8); }  // rd = rb - ra
+	void SUBFE(PpcReg rd, PpcReg ra, PpcReg rb) { XOForm(rd, ra, rb, 136); }
 	void SUBFIC(PpcReg rd, PpcReg ra, s16 imm) { DForm(8, rd, ra, (u16)imm); }
 
 	void AND(PpcReg ra, PpcReg rs, PpcReg rb) { XLogic(ra, rs, rb, 28); }
@@ -174,6 +179,16 @@ public:
 	void STMW(PpcReg rs, PpcReg ra, s16 off) { DForm(47, rs, ra, (u16)off); }
 	void LFD(PpcFReg fd, PpcReg ra, s16 off) { DForm(50, (PpcReg)fd, ra, (u16)off); }
 	void STFD(PpcFReg fs, PpcReg ra, s16 off) { DForm(54, (PpcReg)fs, ra, (u16)off); }
+	void LFS(PpcFReg fd, PpcReg ra, s16 off) { DForm(48, (PpcReg)fd, ra, (u16)off); }
+	void STFS(PpcFReg fs, PpcReg ra, s16 off) { DForm(52, (PpcReg)fs, ra, (u16)off); }
+
+	// Single precision arithmetic (A-form, primary 59).
+	void FADDS(PpcFReg fd, PpcFReg fa, PpcFReg fb) { Write32((59u << 26) | ((u32)fd << 21) | ((u32)fa << 16) | ((u32)fb << 11) | (21 << 1)); }
+	void FSUBS(PpcFReg fd, PpcFReg fa, PpcFReg fb) { Write32((59u << 26) | ((u32)fd << 21) | ((u32)fa << 16) | ((u32)fb << 11) | (20 << 1)); }
+	void FDIVS(PpcFReg fd, PpcFReg fa, PpcFReg fb) { Write32((59u << 26) | ((u32)fd << 21) | ((u32)fa << 16) | ((u32)fb << 11) | (18 << 1)); }
+	void FMULS(PpcFReg fd, PpcFReg fa, PpcFReg fc) { Write32((59u << 26) | ((u32)fd << 21) | ((u32)fa << 16) | ((u32)fc << 6) | (25 << 1)); }
+	// Unordered compare into a CR field: LT, GT, EQ, UN.
+	void FCMPU(PpcFReg fa, PpcFReg fb, int cr = 0) { Write32((63u << 26) | ((u32)cr << 23) | ((u32)fa << 16) | ((u32)fb << 11)); }
 
 	// Indexed, and byte-reversed (for little-endian guest memory).
 	void LWZX(PpcReg rd, PpcReg ra, PpcReg rb) { XLoad(rd, ra, rb, 23); }

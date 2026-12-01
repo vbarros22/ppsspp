@@ -61,38 +61,43 @@ private:
 	void CompIR_Div(IRInst inst) override { CompIR_Generic(inst); }
 	void CompIR_Exit(IRInst inst) override;
 	void CompIR_ExitIf(IRInst inst) override;
-	void CompIR_FArith(IRInst inst) override { CompIR_Generic(inst); }
-	void CompIR_FAssign(IRInst inst) override { CompIR_Generic(inst); }
-	void CompIR_FCompare(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_FArith(IRInst inst) override;
+	void CompIR_FAssign(IRInst inst) override;
+	void CompIR_FCompare(IRInst inst) override;
 	void CompIR_FCondAssign(IRInst inst) override { CompIR_Generic(inst); }
 	void CompIR_FCvt(IRInst inst) override { CompIR_Generic(inst); }
-	void CompIR_FLoad(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_FLoad(IRInst inst) override;
 	void CompIR_FRound(IRInst inst) override { CompIR_Generic(inst); }
 	void CompIR_FSat(IRInst inst) override { CompIR_Generic(inst); }
 	void CompIR_FSpecial(IRInst inst) override { CompIR_Generic(inst); }
-	void CompIR_FStore(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_FStore(IRInst inst) override;
 	void CompIR_Generic(IRInst inst) override;
 	void CompIR_HiLo(IRInst inst) override;
 	void CompIR_Interpret(IRInst inst) override { CompIR_Generic(inst); }
 	void CompIR_Load(IRInst inst) override;
 	void CompIR_LoadShift(IRInst inst) override { CompIR_Generic(inst); }
 	void CompIR_Logic(IRInst inst) override;
-	void CompIR_Mult(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_Mult(IRInst inst) override;
 	void CompIR_RoundingMode(IRInst inst) override { CompIR_Generic(inst); }
 	void CompIR_Shift(IRInst inst) override;
 	void CompIR_Store(IRInst inst) override;
 	void CompIR_StoreShift(IRInst inst) override { CompIR_Generic(inst); }
 	void CompIR_System(IRInst inst) override { CompIR_Generic(inst); }
-	void CompIR_Transfer(IRInst inst) override { CompIR_Generic(inst); }
-	void CompIR_VecArith(IRInst inst) override { CompIR_Generic(inst); }
-	void CompIR_VecAssign(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_Transfer(IRInst inst) override;
+	void CompIR_VecArith(IRInst inst) override;
+	void CompIR_VecAssign(IRInst inst) override;
 	void CompIR_VecHoriz(IRInst inst) override { CompIR_Generic(inst); }
-	void CompIR_VecLoad(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_VecLoad(IRInst inst) override;
 	void CompIR_VecPack(IRInst inst) override { CompIR_Generic(inst); }
-	void CompIR_VecStore(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_VecStore(IRInst inst) override;
 	void CompIR_ValidateAddress(IRInst inst) override { CompIR_Generic(inst); }
 
 	void LoadGPR(PpcGen::PpcReg r, IRReg ir);
+	// FPRs (and VFPU registers, after them) as raw bits through a GPR, or as floats.
+	void LoadFPRBits(PpcGen::PpcReg r, IRReg ir);
+	void StoreFPRBits(PpcGen::PpcReg r, IRReg ir);
+	void LoadFPR(PpcGen::PpcFReg f, IRReg ir);
+	void StoreFPR(PpcGen::PpcFReg f, IRReg ir);
 	void StoreGPR(PpcGen::PpcReg r, IRReg ir);
 	// Host address of the guest address in `addrReg` plus `offset`, as the index for an indexed
 	// access off MEMBASEREG. Returns the register holding it.

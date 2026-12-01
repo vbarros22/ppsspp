@@ -159,9 +159,37 @@ void IRNativeBackend::DoMIPSInst(uint32_t value, MIPSState *mips) {
 
 // This is called from IR->JIT implementation to fall back to the IR interpreter for missing ops.
 // Not fast.
+#if PPSSPP_ARCH(POWERPC)
+// How often each op went through DoIRInst, for the periodic perf log (LogGenericIRStats).
+static uint32_t g_genericOpCounts[256];
+
+void LogGenericIRStats() {
+	uint32_t total = 0;
+	int order[256];
+	for (int i = 0; i < 256; i++) {
+		order[i] = i;
+		total += g_genericOpCounts[i];
+	}
+	if (total == 0)
+		return;
+	std::partial_sort(order, order + 8, order + 256, [](int a, int b) { return g_genericOpCounts[a] > g_genericOpCounts[b]; });
+	char buf[512];
+	int pos = snprintf(buf, sizeof(buf), "Perf: %u IR ops via the interpreter:", total);
+	for (int i = 0; i < 8 && g_genericOpCounts[order[i]] != 0 && pos < (int)sizeof(buf) - 40; i++) {
+		const IRMeta *meta = GetIRMeta((IROp)order[i]);
+		pos += snprintf(buf + pos, sizeof(buf) - pos, " %s %u", meta ? meta->name : "?", g_genericOpCounts[order[i]]);
+	}
+	NOTICE_LOG(Log::JIT, "%s", buf);
+	memset(g_genericOpCounts, 0, sizeof(g_genericOpCounts));
+}
+#endif
+
 uint32_t IRNativeBackend::DoIRInst(uint64_t value, MIPSState *mips) {
 	IRInst inst[2]{};
 	memcpy(&inst[0], &value, sizeof(value));
+#if PPSSPP_ARCH(POWERPC)
+	g_genericOpCounts[(uint8_t)inst[0].op]++;
+#endif
 	if constexpr (enableDebugStats)
 		debugSeenNotCompiledIR[(uint8_t)inst[0].op]++;
 	// Doesn't really matter what value it returns as PC.

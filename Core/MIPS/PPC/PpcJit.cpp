@@ -393,6 +393,11 @@ void PpcJitBackend::CompIR_Basic(IRInst inst) {
 		StoreGPR(SCRATCH1, inst.dest);
 		break;
 
+	case IROp::SetConstF:
+		MOVI2R(SCRATCH1, inst.constant);
+		StoreFPRBits(SCRATCH1, inst.dest);
+		break;
+
 	case IROp::Downcount:
 		ADDI32(DOWNCOUNTREG, DOWNCOUNTREG, -(s32)inst.constant);
 		break;
