@@ -53,16 +53,67 @@ static bool g_codegenQueried = false;
 static int g_codegenMethod = 0;
 static char g_codegenReport[512];
 
-static bool CopyBySwitching(void *dst, const void *src, size_t size) {
-	// The mode may be per core: don't let the thread move to another core in the middle.
+// Returns -1 if the thread isn't on the codegen core (where the switch works: elsewhere it hangs), else
+// whether it worked.
+static int CopyBySwitchingHere(void *dst, const void *src, size_t size) {
+	// With interrupts off, the thread can't move to another core in the middle.
 	int irq = OSDisableInterrupts();
-	bool ok = false;
-	if (OSSwitchSecCodeGenMode(CODEGEN_RW_)) {
-		memcpy(dst, src, size);
-		DCFlushRange(dst, size);
-		ok = OSSwitchSecCodeGenMode(CODEGEN_R_X) != FALSE;
+	int result = -1;
+	if (OSGetCoreId() == OSGetCodegenCore()) {
+		result = 0;
+		if (OSSwitchSecCodeGenMode(CODEGEN_RW_)) {
+			memcpy(dst, src, size);
+			DCFlushRange(dst, size);
+			result = OSSwitchSecCodeGenMode(CODEGEN_R_X) != FALSE ? 1 : 0;
+		}
 	}
 	OSRestoreInterrupts(irq);
+	return result;
+}
+
+struct CodegenCopyJob {
+	void *dst;
+	const void *src;
+	size_t size;
+	int result;
+};
+
+static int CodegenCopyThread(int argc, void *argv) {
+	CodegenCopyJob *job = (CodegenCopyJob *)argv;
+	job->result = CopyBySwitchingHere(job->dst, job->src, job->size);
+	return 0;
+}
+
+// Threads don't reliably stay where their affinity says (the loader thread kept moving between cores at
+// boot), so off the codegen core, the copy runs on a short-lived thread that can only run there.
+static bool CopyBySwitching(void *dst, const void *src, size_t size) {
+	int result = CopyBySwitchingHere(dst, src, size);
+	if (result >= 0)
+		return result != 0;
+	static int logged = 0;
+	if (logged++ < 3)
+		NOTICE_LOG(Log::JIT, "Codegen copy from core %u: running it on a thread on core %u", OSGetCoreId(), OSGetCodegenCore());
+	const uint32_t core = OSGetCodegenCore();
+	const uint32_t stackSize = 16 * 1024;
+	OSThread *thread = (OSThread *)memalign(16, sizeof(OSThread));
+	uint8_t *stack = (uint8_t *)memalign(16, stackSize);
+	if (!thread || !stack) {
+		free(thread);
+		free(stack);
+		return false;
+	}
+	memset(thread, 0, sizeof(OSThread));
+	CodegenCopyJob job{ dst, src, size, -1 };
+	bool ok = false;
+	if (OSCreateThread(thread, &CodegenCopyThread, 0, &job, stack + stackSize, stackSize,
+			OSGetThreadPriority(OSGetCurrentThread()), (OSThreadAttributes)(1 << core))) {
+		OSResumeThread(thread);
+		int unused = 0;
+		OSJoinThread(thread, &unused);
+		ok = job.result == 1;
+	}
+	free(stack);
+	free(thread);
 	return ok;
 }
 
@@ -130,13 +181,6 @@ size_t WiiUCodegenFreeSize() {
 }
 
 bool WiiUCodegenCopy(void *dst, const void *src, size_t size) {
-	// The codegen area can only be switched to writable on its core: anywhere else the copy hangs.
-	if (OSGetCoreId() != OSGetCodegenCore())
-		WiiUCodegenPinThread();
-	if (OSGetCoreId() != OSGetCodegenCore()) {
-		ERROR_LOG(Log::JIT, "Codegen copy: can't get onto the codegen core %u (on %u)", OSGetCodegenCore(), OSGetCoreId());
-		return false;
-	}
 	static int failures = 0;
 	static int logged = 0;
 	const bool log = logged++ < 3;
