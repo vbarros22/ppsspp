@@ -25,6 +25,8 @@
 #include <proc_ui/procui.h>
 #include <sysapp/launch.h>
 #include <vpad/input.h>
+#include <padscore/kpad.h>
+#include <padscore/wpad.h>
 #include <whb/gfx.h>
 #include <whb/proc.h>
 
@@ -127,11 +129,145 @@ static const ButtonMap kButtons[] = {
 
 static bool g_touchDown = false;
 
+// The stick values of all controllers this frame: each axis goes to the one pushed furthest, so any
+// controller can play (the PSP has one player).
+static float g_sticks[4];
+
+static void MergeSticks(float lx, float ly, float rx, float ry) {
+	const float v[4] = { lx, -ly, rx, -ry };
+	for (int i = 0; i < 4; i++) {
+		if (fabsf(v[i]) > fabsf(g_sticks[i]))
+			g_sticks[i] = v[i];
+	}
+}
+
+// Pro Controller and Classic Controller: the same button bits.
+static const ButtonMap kProButtons[] = {
+	{ WPAD_PRO_BUTTON_B, NKCODE_BUTTON_2 },
+	{ WPAD_PRO_BUTTON_A, NKCODE_BUTTON_3 },
+	{ WPAD_PRO_BUTTON_Y, NKCODE_BUTTON_4 },
+	{ WPAD_PRO_BUTTON_X, NKCODE_BUTTON_1 },
+	{ WPAD_PRO_BUTTON_L, NKCODE_BUTTON_7 },
+	{ WPAD_PRO_BUTTON_R, NKCODE_BUTTON_8 },
+	{ WPAD_PRO_BUTTON_ZL, NKCODE_BUTTON_L2 },
+	{ WPAD_PRO_BUTTON_ZR, NKCODE_BUTTON_R2 },
+	{ WPAD_PRO_BUTTON_PLUS, NKCODE_BUTTON_10 },
+	{ WPAD_PRO_BUTTON_MINUS, NKCODE_BUTTON_9 },
+	{ WPAD_PRO_BUTTON_UP, NKCODE_DPAD_UP },
+	{ WPAD_PRO_BUTTON_DOWN, NKCODE_DPAD_DOWN },
+	{ WPAD_PRO_BUTTON_LEFT, NKCODE_DPAD_LEFT },
+	{ WPAD_PRO_BUTTON_RIGHT, NKCODE_DPAD_RIGHT },
+	{ WPAD_PRO_BUTTON_STICK_L, NKCODE_BUTTON_THUMBL },
+	{ WPAD_PRO_BUTTON_STICK_R, NKCODE_BUTTON_THUMBR },
+};
+
+// A Wii Remote on its own, held sideways (D-pad on the left): 2 is Cross, 1 Square, B Circle, A Triangle.
+static const ButtonMap kRemoteButtons[] = {
+	{ WPAD_BUTTON_2, NKCODE_BUTTON_2 },
+	{ WPAD_BUTTON_B, NKCODE_BUTTON_3 },
+	{ WPAD_BUTTON_1, NKCODE_BUTTON_4 },
+	{ WPAD_BUTTON_A, NKCODE_BUTTON_1 },
+	{ WPAD_BUTTON_PLUS, NKCODE_BUTTON_10 },
+	{ WPAD_BUTTON_MINUS, NKCODE_BUTTON_9 },
+	{ WPAD_BUTTON_UP, NKCODE_DPAD_LEFT },
+	{ WPAD_BUTTON_DOWN, NKCODE_DPAD_RIGHT },
+	{ WPAD_BUTTON_LEFT, NKCODE_DPAD_DOWN },
+	{ WPAD_BUTTON_RIGHT, NKCODE_DPAD_UP },
+};
+
+static void SendButtonChanges(const ButtonMap *map, size_t count, uint32_t before, uint32_t now) {
+	const uint32_t changed = before ^ now;
+	if (!changed)
+		return;
+	for (size_t i = 0; i < count; i++) {
+		if (!(changed & map[i].vpad))
+			continue;
+		NativeKey(KeyInput(DEVICE_ID_PAD_0, map[i].key, (now & map[i].vpad) ? KeyInputFlags::DOWN : KeyInputFlags::UP));
+	}
+}
+
+struct WiiControllerState {
+	// Which map the held buttons are in (0 none, 1 Pro/Classic, 2 Remote), and the buttons held.
+	int kind;
+	uint32_t hold;
+};
+static WiiControllerState g_wiiControllers[4];
+
+static void PollWiiControllers() {
+	for (int chan = 0; chan < 4; chan++) {
+		WiiControllerState &state = g_wiiControllers[chan];
+		KPADStatus kpad{};
+		int kind = 0;
+		uint32_t hold = 0;
+		if (KPADRead((KPADChan)chan, &kpad, 1) > 0 && kpad.error == 0) {
+			switch (kpad.extensionType) {
+			case WPAD_EXT_PRO_CONTROLLER:
+				kind = 1;
+				hold = kpad.pro.hold;
+				MergeSticks(kpad.pro.leftStick.x, kpad.pro.leftStick.y, kpad.pro.rightStick.x, kpad.pro.rightStick.y);
+				break;
+			case WPAD_EXT_CLASSIC:
+			case WPAD_EXT_MPLUS_CLASSIC:
+				kind = 1;
+				hold = kpad.classic.hold;
+				MergeSticks(kpad.classic.leftStick.x, kpad.classic.leftStick.y, kpad.classic.rightStick.x, kpad.classic.rightStick.y);
+				break;
+			case WPAD_EXT_NUNCHUK:
+			case WPAD_EXT_MPLUS_NUNCHUK:
+				// The remote's buttons, and the Nunchuk's stick as the left stick.
+				kind = 2;
+				hold = kpad.hold;
+				MergeSticks(kpad.nunchuk.stick.x, kpad.nunchuk.stick.y, 0.0f, 0.0f);
+				break;
+			case WPAD_EXT_CORE:
+			case WPAD_EXT_MPLUS:
+				kind = 2;
+				hold = kpad.hold;
+				break;
+			default:
+				break;
+			}
+		} else if (state.kind == 0) {
+			continue;
+		}
+		// Release what the old kind held when it changes (or the controller went away).
+		if (kind != state.kind && state.kind != 0) {
+			if (state.kind == 1)
+				SendButtonChanges(kProButtons, ARRAY_SIZE(kProButtons), state.hold, 0);
+			else
+				SendButtonChanges(kRemoteButtons, ARRAY_SIZE(kRemoteButtons), state.hold, 0);
+			state.hold = 0;
+		}
+		if (kind == 1)
+			SendButtonChanges(kProButtons, ARRAY_SIZE(kProButtons), state.hold, hold);
+		else if (kind == 2)
+			SendButtonChanges(kRemoteButtons, ARRAY_SIZE(kRemoteButtons), state.hold, hold);
+		state.kind = kind;
+		state.hold = hold;
+	}
+}
+
+static void PollGamePad();
+
+static void PollInput() {
+	for (float &v : g_sticks)
+		v = 0.0f;
+	PollGamePad();
+	PollWiiControllers();
+	AxisInput axes[4];
+	axes[0] = AxisInput{ DEVICE_ID_PAD_0, JOYSTICK_AXIS_X, g_sticks[0] };
+	axes[1] = AxisInput{ DEVICE_ID_PAD_0, JOYSTICK_AXIS_Y, g_sticks[1] };
+	axes[2] = AxisInput{ DEVICE_ID_PAD_0, JOYSTICK_AXIS_Z, g_sticks[2] };
+	axes[3] = AxisInput{ DEVICE_ID_PAD_0, JOYSTICK_AXIS_RZ, g_sticks[3] };
+	NativeAxis(axes, 4);
+}
+
 static void PollGamePad() {
 	VPADStatus status;
 	VPADReadError err;
 	if (VPADRead(VPAD_CHAN_0, &status, 1, &err) <= 0 || err != VPAD_READ_SUCCESS)
 		return;
+	MergeSticks(status.leftStick.x, status.leftStick.y, status.rightStick.x, status.rightStick.y);
 
 	// Both sticks pressed in: record a GE frame dump of the next frame (PSP/SYSTEM/DUMP), for
 	// replaying on a PC.
@@ -152,12 +288,6 @@ static void PollGamePad() {
 			NativeKey(KeyInput(DEVICE_ID_PAD_0, b.key, KeyInputFlags::UP));
 	}
 
-	AxisInput axes[4];
-	axes[0] = AxisInput{ DEVICE_ID_PAD_0, JOYSTICK_AXIS_X, status.leftStick.x };
-	axes[1] = AxisInput{ DEVICE_ID_PAD_0, JOYSTICK_AXIS_Y, -status.leftStick.y };
-	axes[2] = AxisInput{ DEVICE_ID_PAD_0, JOYSTICK_AXIS_Z, status.rightStick.x };
-	axes[3] = AxisInput{ DEVICE_ID_PAD_0, JOYSTICK_AXIS_RZ, -status.rightStick.y };
-	NativeAxis(axes, 4);
 
 	// The GamePad shows the whole backbuffer, scaled to its 854x480 screen.
 	VPADTouchData tp;
@@ -273,6 +403,9 @@ bool System_MakeRequest(SystemRequestType type, int requestId, const std::string
 
 int main(int argc, char **argv) {
 	WHBProcInit();
+	// Pro Controllers, Wii Remotes and their extensions.
+	KPADInit();
+	WPADEnableURCC(TRUE);
 	mkdir(kMemstickDir, 0777);
 	mkdir(kAppDir, 0777);
 	BootLog("--- PPSSPP starting ---");
@@ -309,7 +442,7 @@ int main(int argc, char **argv) {
 	} else {
 		BootLog("graphics init done, running");
 		while ((running = WHBProcIsRunning())) {
-			PollGamePad();
+			PollInput();
 			NativeFrame(&graphics);
 		}
 		g_leftForeground = true;
