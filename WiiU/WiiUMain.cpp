@@ -128,6 +128,7 @@ static const ButtonMap kButtons[] = {
 };
 
 static bool g_touchDown = false;
+static void RecordFrameDump();
 
 // The stick values of all controllers this frame: each axis goes to the one pushed furthest, so any
 // controller can play (the PSP has one player).
@@ -238,13 +239,30 @@ static void PollWiiControllers() {
 				SendButtonChanges(kRemoteButtons, ARRAY_SIZE(kRemoteButtons), state.hold, 0);
 			state.hold = 0;
 		}
-		if (kind == 1)
+		if (kind == 1) {
+			const uint32_t pressed = hold & ~state.hold;
+			const uint32_t bothSticks = WPAD_PRO_BUTTON_STICK_L | WPAD_PRO_BUTTON_STICK_R;
+			if ((hold & bothSticks) == bothSticks && (pressed & bothSticks))
+				RecordFrameDump();
 			SendButtonChanges(kProButtons, ARRAY_SIZE(kProButtons), state.hold, hold);
+		}
 		else if (kind == 2)
 			SendButtonChanges(kRemoteButtons, ARRAY_SIZE(kRemoteButtons), state.hold, hold);
 		state.kind = kind;
 		state.hold = hold;
 	}
+}
+
+// Both sticks pressed in: record a GE frame dump of the next frame (PSP/SYSTEM/DUMP), for replaying on a PC.
+static void RecordFrameDump() {
+	if (!gpu)
+		return;
+	gpu->GetRecorder()->RecordNextFrame([](const Path &dumpPath) {
+		NOTICE_LOG(Log::G3D, "WiiU: frame dump written to %s", dumpPath.c_str());
+	});
+	NOTICE_LOG(Log::G3D, "WiiU: recording a frame dump");
+	extern int g_gx2FlushLog;
+	g_gx2FlushLog = 6000;
 }
 
 static void PollGamePad();
@@ -272,14 +290,9 @@ static void PollGamePad() {
 	// Both sticks pressed in: record a GE frame dump of the next frame (PSP/SYSTEM/DUMP), for
 	// replaying on a PC.
 	const uint32_t bothSticks = VPAD_BUTTON_STICK_L | VPAD_BUTTON_STICK_R;
-	if ((status.hold & bothSticks) == bothSticks && (status.trigger & bothSticks) && gpu) {
-		gpu->GetRecorder()->RecordNextFrame([](const Path &dumpPath) {
-			NOTICE_LOG(Log::G3D, "WiiU: frame dump written to %s", dumpPath.c_str());
-		});
-		NOTICE_LOG(Log::G3D, "WiiU: recording a frame dump");
-		extern int g_gx2FlushLog;
-		g_gx2FlushLog = 6000;
-	}
+	if ((status.hold & bothSticks) == bothSticks && (status.trigger & bothSticks))
+		RecordFrameDump();
+
 
 	for (const ButtonMap &b : kButtons) {
 		if (status.trigger & b.vpad)
