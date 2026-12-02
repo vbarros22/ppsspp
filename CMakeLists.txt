@@ -1583,7 +1583,10 @@ if(TargetBin)
 	endif()
 	if(WIIU)
 		wut_create_rpx(${TargetBin})
-		wut_create_wuhb(${TargetBin} NAME "PPSSPP" SHORTNAME "PPSSPP" AUTHOR "PPSSPP Team / Wii U port")
+		wut_create_wuhb(${TargetBin} NAME "PPSSPP" SHORTNAME "PPSSPP" AUTHOR "PPSSPP Team / Wii U port"
+			ICON "${CMAKE_SOURCE_DIR}/WiiU/meta/icon.png"
+			TVSPLASH "${CMAKE_SOURCE_DIR}/WiiU/meta/splash_tv.png"
+			DRCSPLASH "${CMAKE_SOURCE_DIR}/WiiU/meta/splash_drc.png")
 	endif()
 endif()
 
