@@ -1022,7 +1022,13 @@ void DumpExecute::Framebuf(int level, u32 ptr, u32 sz, bool needed) {
 		u32 pad;
 	};
 
-	const FramebufData header = ReadPushbuf<FramebufData>(pushbuf_, ptr);
+	FramebufData header = ReadPushbuf<FramebufData>(pushbuf_, ptr);
+	// Dumps recorded on big-endian hosts (Wii U) before this was fixed have this header byte-swapped.
+	if (!Memory::IsVRAMAddress(header.addr) && Memory::IsVRAMAddress(bswap32(header.addr))) {
+		header.addr = bswap32(header.addr);
+		header.bufw = (int)bswap32((u32)header.bufw);
+		header.flags = bswap32(header.flags);
+	}
 	const FramebufData *framebuf = &header;
 
 	if (lastTex_[level] != framebuf->addr || lastBufw_[level] != framebuf->bufw) {

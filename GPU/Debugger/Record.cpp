@@ -519,15 +519,16 @@ void Recorder::EmitTextureData(int level, u32 texaddr) {
 
 	ReadbackUndrawnVRAM(texaddr, bytes);
 	if (Memory::IsVRAMAddress(texaddr)) {
+		// The file is little-endian (big-endian hosts wrote this header byte-swapped).
 		struct FramebufData {
-			u32 addr;
-			int bufw;
-			u32 flags;
-			u32 pad;
+			u32_le addr;
+			s32_le bufw;
+			u32_le flags;
+			u32_le pad;
 		};
 
 		u32 flags = GetTargetFlags(texaddr, bytes);
-		FramebufData framebuf{ texaddr, bufw, flags };
+		FramebufData framebuf{ texaddr, bufw, flags, 0 };
 		framebufData.resize(sizeof(framebuf) + bytes);
 		memcpy(&framebufData[0], &framebuf, sizeof(framebuf));
 		memcpy(&framebufData[sizeof(framebuf)], p, bytes);
