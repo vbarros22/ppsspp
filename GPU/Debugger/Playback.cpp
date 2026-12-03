@@ -23,12 +23,14 @@
 #include <map>
 #include <condition_variable>
 #include <vector>
+#include <set>
 #include <thread>
 #include <snappy-c.h>
 #include <zstd.h>
 
 #include "Common/Profiler/Profiler.h"
 #include "Common/CommonTypes.h"
+#include "Common/Swap.h"
 #include "Common/Log.h"
 #include "Common/Thread/ThreadUtil.h"
 #include "Common/System/Request.h"
@@ -112,6 +114,17 @@ template <typename T>
 static T ReadPushbuf(const std::vector<u8> &pushbuf, u32 ptr) {
 	T value;
 	memcpy(&value, pushbuf.data() + ptr, sizeof(T));
+#if COMMON_BIG_ENDIAN
+	// The recorder's own structs (all 32-bit words) are little-endian in the file: back to how it had them.
+	static_assert(sizeof(T) % 4 == 0, "32-bit words only");
+	u8 *bytes = (u8 *)&value;
+	for (size_t i = 0; i < sizeof(T); i += 4) {
+		u32 w;
+		memcpy(&w, bytes + i, 4);
+		w = bswap32(w);
+		memcpy(bytes + i, &w, 4);
+	}
+#endif
 	return value;
 }
 
@@ -410,7 +423,8 @@ private:
 	u32 execListPos = 0;
 	u32 execListID = 0;
 	const int LIST_BUF_SIZE = 256 * 1024;
-	std::vector<u32> execListQueue;
+	// Copied into PSP memory as a display list, so little-endian.
+	std::vector<u32_le> execListQueue;
 	// Control points of the patch Init() draws to reset the zero-normal state.
 	u32 resetPatch_ = 0;
 	u16 lastBufw_[8]{};
@@ -519,11 +533,11 @@ void DumpExecute::Registers(u32 ptr, u32 sz) {
 	}
 
 	// Only a crafted dump queues this much between two register blocks.
-	if (execListQueue.size() * sizeof(u32) + sz + 12 > (size_t)LIST_BUF_SIZE) {
+	if (execListQueue.size() * sizeof(u32_le) + sz + 12 > (size_t)LIST_BUF_SIZE) {
 		ERROR_LOG(Log::GeDebugger, "Too many queued commands (%d), dropping them", (int)execListQueue.size());
 		execListQueue.clear();
 	}
-	u32 pendingSize = (u32)execListQueue.size() * sizeof(u32);
+	u32 pendingSize = (u32)execListQueue.size() * sizeof(u32_le);
 	// Validate space for jump.
 	u32 allocSize = pendingSize + sz + 8;
 	if (execListPos + allocSize >= execListBuf + LIST_BUF_SIZE) {
@@ -1160,8 +1174,7 @@ void DumpExecute::Display(u32 ptr, u32 sz, bool allowFlip) {
 }
 
 void DumpExecute::EdramTrans(u32 ptr, u32 sz) {
-	uint32_t value;
-	memcpy(&value, pushbuf_.data() + ptr, 4);
+	const uint32_t value = ReadPushbuf<u32>(pushbuf_, ptr);
 
 	// Sync up drawing.
 	SyncStall();
@@ -1298,10 +1311,11 @@ ReplayResult DumpExecute::Run() {
 // allocating for them.
 template <typename T>
 static bool ReadCompressed(u32 fp, u64 fileSize, std::vector<T> &dest, u32 count, uint32_t version) {
-	u32 compressed_size = 0;
-	if (pspFileSystem.ReadFile(fp, (u8 *)&compressed_size, sizeof(compressed_size)) != sizeof(compressed_size)) {
+	u32_le compressedSizeLE = 0;
+	if (pspFileSystem.ReadFile(fp, (u8 *)&compressedSizeLE, sizeof(compressedSizeLE)) != sizeof(compressedSizeLE)) {
 		return false;
 	}
+	const u32 compressed_size = compressedSizeLE;
 	const u64 pos = pspFileSystem.GetSeekPos(fp);
 	if (pos > fileSize || compressed_size > fileSize - pos) {
 		return false;
@@ -1415,6 +1429,8 @@ static u32 LoadReplay(const std::string &filename) {
 	const u64 fileSize = pspFileSystem.GetFileInfoByHandle(fp).size;
 	Header header{};
 	const size_t headerRead = pspFileSystem.ReadFile(fp, (u8 *)&header, sizeof(header));
+	// The file is little-endian (see Recorder::WriteRecording).
+	header.version = (u32)*(u32_le *)&header.version;
 	u32 version = header.version;
 
 	if (headerRead != sizeof(header) || memcmp(header.magic, HEADER_MAGIC, sizeof(header.magic)) != 0 || header.version > VERSION || header.version < MIN_VERSION) {
@@ -1444,10 +1460,11 @@ static u32 LoadReplay(const std::string &filename) {
 		System_SetWindowTitle("(GE frame dump: old format, missing DISC_ID)");
 	}
 
-	u32 sz = 0;
-	pspFileSystem.ReadFile(fp, (u8 *)&sz, sizeof(sz));
-	u32 bufsz = 0;
-	pspFileSystem.ReadFile(fp, (u8 *)&bufsz, sizeof(bufsz));
+	u32_le szLE = 0;
+	pspFileSystem.ReadFile(fp, (u8 *)&szLE, sizeof(szLE));
+	u32_le bufszLE = 0;
+	pspFileSystem.ReadFile(fp, (u8 *)&bufszLE, sizeof(bufszLE));
+	const u32 sz = szLE, bufsz = bufszLE;
 
 	bool truncated = false;
 	truncated = truncated || !ReadCompressed(fp, fileSize, lastExecCommands, sz, header.version);
@@ -1459,6 +1476,14 @@ static u32 LoadReplay(const std::string &filename) {
 		ERROR_LOG(Log::GeDebugger, "Truncated GE dump detected - can't replay");
 		return 0;
 	}
+#if COMMON_BIG_ENDIAN
+	// The command table back to native. The pushbuf stays as in the file, little-endian like PSP memory: its
+	// register words are copied into display lists as they are.
+	for (Command &c : lastExecCommands) {
+		c.sz = bswap32(c.sz);
+		c.ptr = bswap32(c.ptr);
+	}
+#endif
 	if (!ValidateReplayCommands(lastExecCommands, lastExecPushbuf)) {
 		ERROR_LOG(Log::GeDebugger, "Invalid GE dump commands detected - can't replay");
 		return 0;
