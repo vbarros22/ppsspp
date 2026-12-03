@@ -1044,7 +1044,9 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 	// For now, turn off culling on platforms where we don't have SIMD bounding box tests, like RISC-V.
 	// True means the bounding box test is skipped (through mode, morphing, skinning), not that the draw passed it.
 	// Those get UncheckedClipInfoFlags(), so they're never clipped or culled on the CPU either.
-#if PPSSPP_ARCH(ARM_NEON) || PPSSPP_ARCH(SSE2)
+	// The Wii U needs the test even with scalar math: without clip distances, it's what clips draws crossing the
+	// near plane on the CPU (Hajime no Ippo's and Dissidia's scenery drew spikes and slabs from behind the camera).
+#if PPSSPP_ARCH(ARM_NEON) || PPSSPP_ARCH(SSE2) || PPSSPP_PLATFORM(WIIU)
 
 #define PASSES_CULLING ((vertexType & (GE_VTYPE_THROUGH_MASK | GE_VTYPE_MORPHCOUNT_MASK | GE_VTYPE_WEIGHT_MASK)) != 0)
 
