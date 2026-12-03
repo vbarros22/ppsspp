@@ -20,7 +20,14 @@
 #include "ppsspp_config.h"
 
 #include "Common/Math/SIMDHeaders.h"
+#include "Common/Swap.h"
 #include "GPU/Common/IndexGenerator.h"
+
+#if COMMON_BIG_ENDIAN
+static constexpr bool kNativeLittleEndian = false;
+#else
+static constexpr bool kNativeLittleEndian = true;
+#endif
 
 // Points don't need indexing...
 const u8 IndexGenerator::indexedPrimitiveType[7] = {
@@ -257,7 +264,8 @@ template <class ITypeLE>
 void IndexGenerator::TranslateList(int numInds, const ITypeLE *inds, int indexOffset, bool clockwise) {
 	// We only bother doing this minor optimization in triangle list, since it's by far the most
 	// common operation that can benefit.
-	if (sizeof(ITypeLE) == sizeof(inds_[0]) && indexOffset == 0 && clockwise) {
+	// The copy only works where the PSP's little-endian indices are already in native order.
+	if (kNativeLittleEndian && sizeof(ITypeLE) == sizeof(inds_[0]) && indexOffset == 0 && clockwise) {
 		memcpy(inds_, inds, numInds * sizeof(ITypeLE));
 		inds_ += numInds;
 	} else {
