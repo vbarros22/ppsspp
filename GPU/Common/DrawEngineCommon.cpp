@@ -16,6 +16,8 @@
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
 #include <algorithm>
+#include "Common/WiiUCache.h"
+#include "Common/WiiUPerf.h"
 #include <cfloat>
 #include <cmath>
 #include <optional>
@@ -446,8 +448,122 @@ static bool ReachesPastDepthRange(float minProjZ, float maxProjZ) {
 	return (depthRangeMin != 0 && minProjZ < depthRangeMin) || (depthRangeMax != 0xFFFF && maxProjZ > depthRangeMax);
 }
 
+#if PPSSPP_PLATFORM(WIIU) || defined(BBOX_SCALAR_TEST)
+
+struct BoundingBoxScalarResult {
+	bool insideLeft, insideRight, insideTop, insideBottom, insideNear, insideFar;
+	bool anyOutsideZ, anyBehindNear;
+	float minProjZ, maxProjZ;
+};
+
+// The bounding box test one vertex at a time, for the Wii U's CPU, which has no SIMD for this. The scalar stand-in
+// for Vec4F32 kept the lanes in memory, and converting each little-endian or integer position to float went through
+// memory right away (the CPU can't move a value between integer and float registers), stalling on the store just
+// made. So the positions of a chunk are first laid out as float bit patterns (or, for integers, the doubles they
+// convert exactly to) with integer instructions only, then read back as floats for the math, which is done in the
+// same order as the vector version, unfused, for the same rounding.
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+template<u32 posFmt, u32 idxFmt>
+static void TestBoundingBoxScalar(const float *m, const void *vdata, const void *idata, int vertexCount, const VertexDecoder *dec, BoundingBoxScalarResult *r) {
+	const int stride = dec->VertexSize();
+	const s8 *srcdata = (const s8 *)vdata + dec->posoff;
+	const float vpZScale = gstate.getViewportZScale();
+	const bool depthClip = gstate.isDepthClipEnabled();
+	const float m0 = m[0], m1 = m[1], m2 = m[2], m3 = m[3];
+	const float m4 = m[4], m5 = m[5], m6 = m[6], m7 = m[7];
+	const float m8 = m[8], m9 = m[9], m10 = m[10], m11 = m[11];
+	const float m12 = m[12], m13 = m[13], m14 = m[14], m15 = m[15];
+
+	bool inL = false, inR = false, inT = false, inB = false, inN = false, inF = false, outZ = false, behind = false;
+	float minZ = FLT_MAX, maxZ = -FLT_MAX;
+
+	enum { CHUNK = 32 };
+	// Float formats: the float bits. Integer formats: the bits of the double 2^52 + 2^31 + v, so v = d - (2^52 + 2^31).
+	u32 fbits[CHUNK * 3];
+	u64 dbits[CHUNK * 3];
+	const double magic = 4503601774854144.0;
+	const float intScale = posFmt == GE_VTYPE_POS_8BIT ? (1.0f / 128.0f) : (1.0f / 32768.0f);
+
+	for (int base = 0; base < vertexCount; base += CHUNK) {
+		const int n = std::min((int)CHUNK, vertexCount - base);
+		for (int k = 0; k < n; k++) {
+			const s8 *v = BoundingBoxVertex<idxFmt>(srcdata, idata, stride, base + k);
+			for (int c = 0; c < 3; c++) {
+				if (posFmt == GE_VTYPE_POS_FLOAT) {
+					fbits[k * 3 + c] = ((const u32_le *)v)[c];
+				} else {
+					const s32 iv = posFmt == GE_VTYPE_POS_8BIT ? (s32)v[c] : (s32)((const s16_le *)v)[c];
+					dbits[k * 3 + c] = (0x43300000ULL << 32) | ((u32)iv ^ 0x80000000);
+				}
+			}
+		}
+		for (int k = 0; k < n; k++) {
+			float ox, oy, oz;
+			if (posFmt == GE_VTYPE_POS_FLOAT) {
+				memcpy(&ox, &fbits[k * 3 + 0], 4);
+				memcpy(&oy, &fbits[k * 3 + 1], 4);
+				memcpy(&oz, &fbits[k * 3 + 2], 4);
+			} else {
+				double dx, dy, dz;
+				memcpy(&dx, &dbits[k * 3 + 0], 8);
+				memcpy(&dy, &dbits[k * 3 + 1], 8);
+				memcpy(&dz, &dbits[k * 3 + 2], 8);
+				ox = (float)(dx - magic) * intScale;
+				oy = (float)(dy - magic) * intScale;
+				oz = (float)(dz - magic) * intScale;
+			}
+
+			const float x = (ox * m0 + oy * m4) + (oz * m8 + m12);
+			const float y = (ox * m1 + oy * m5) + (oz * m9 + m13);
+			const float z = (ox * m2 + oy * m6) + (oz * m10 + m14);
+			const float w = (ox * m3 + oy * m7) + (oz * m11 + m15);
+
+			inL |= x + w >= 0.0f;
+			inR |= w - x >= 0.0f;
+			inT |= y + w >= 0.0f;
+			inB |= w - y >= 0.0f;
+			const float deltaZ = (1.0f / w) * 0.0000304f;
+			const float nearDist = (z + w) + deltaZ;
+			const float farDist = (w - z) + deltaZ;
+			inN |= nearDist >= 0.0f;
+			inF |= farDist >= 0.0f;
+			outZ |= nearDist < 0.0f || farDist < 0.0f;
+			const bool behindNear = z + w < 0.0f;
+			behind |= behindNear;
+
+			if (!(depthClip && behindNear)) {
+				// NaN compares false, so it's never picked.
+				const float projZ = (vpZScale * z) / w;
+				if (projZ < minZ)
+					minZ = projZ;
+				if (projZ > maxZ)
+					maxZ = projZ;
+			}
+		}
+	}
+
+	r->insideLeft = inL; r->insideRight = inR; r->insideTop = inT; r->insideBottom = inB;
+	r->insideNear = inN; r->insideFar = inF; r->anyOutsideZ = outZ; r->anyBehindNear = behind;
+	r->minProjZ = minZ;
+	r->maxProjZ = maxZ;
+}
+#pragma GCC pop_options
+
+#endif
+
 template<u32 posFmt, u32 idxFmt>
 static bool TestBoundingBoxFast(const float *cullMatrix, const void *vdata, const void *idata, int vertexCount, const VertexDecoder *dec, bool cpuCullSupported, ClipInfoFlags *clipInfoFlags) {
+#if PPSSPP_PLATFORM(WIIU) || defined(BBOX_SCALAR_TEST)
+	BoundingBoxScalarResult r;
+	TestBoundingBoxScalar<posFmt, idxFmt>(cullMatrix, vdata, idata, vertexCount, dec, &r);
+	const bool anyInsideLeft = r.insideLeft, anyInsideRight = r.insideRight, anyInsideTop = r.insideTop;
+	const bool anyInsideBottom = r.insideBottom, anyInsideNear = r.insideNear, anyInsideFar = r.insideFar;
+	const bool anyOutsideZBits = r.anyOutsideZ, anyBehindNearBits = r.anyBehindNear;
+	const bool depthClip = gstate.isDepthClipEnabled();
+	float minProjZ = r.minProjZ;
+	float maxProjZ = r.maxProjZ;
+#else
 	// Four vertices at a time, one per lane. Past the end, the last vertex fills the lanes, which changes nothing.
 	// The matrix stays in four registers, multiplied by lane. Splatted, it took sixteen, and was reloaded from the
 	// stack every iteration.
@@ -518,12 +634,10 @@ static bool TestBoundingBoxFast(const float *cullMatrix, const void *vdata, cons
 		maxZ = Select(projZ.CompareGt(maxZ).AndNot(notCounted), projZ, maxZ);
 	}
 
-	if (!AnyCompareBitsSet(insideLeft) || !AnyCompareBitsSet(insideRight) || !AnyCompareBitsSet(insideTop) ||
-		!AnyCompareBitsSet(insideBottom) || !AnyCompareBitsSet(insideNear) || !AnyCompareBitsSet(insideFar)) {
-		// All vertices were outside one side of the clipping cube. We can skip the draw entirely.
-		return false;
-	}
-
+	const bool anyInsideLeft = AnyCompareBitsSet(insideLeft), anyInsideRight = AnyCompareBitsSet(insideRight);
+	const bool anyInsideTop = AnyCompareBitsSet(insideTop), anyInsideBottom = AnyCompareBitsSet(insideBottom);
+	const bool anyInsideNear = AnyCompareBitsSet(insideNear), anyInsideFar = AnyCompareBitsSet(insideFar);
+	const bool anyOutsideZBits = AnyCompareBitsSet(anyOutsideZ), anyBehindNearBits = AnyCompareBitsSet(anyBehindNear);
 	float minProjZ = FLT_MAX;
 	float maxProjZ = -FLT_MAX;
 	for (int i = 0; i < 4; i++) {
@@ -532,13 +646,19 @@ static bool TestBoundingBoxFast(const float *cullMatrix, const void *vdata, cons
 		if (maxZ[i] > maxProjZ)
 			maxProjZ = maxZ[i];
 	}
+#endif
+
+	if (!anyInsideLeft || !anyInsideRight || !anyInsideTop || !anyInsideBottom || !anyInsideNear || !anyInsideFar) {
+		// All vertices were outside one side of the clipping cube. We can skip the draw entirely.
+		return false;
+	}
 
 	const float vpZOffset = gstate.getViewportZCenter();
 	minProjZ += vpZOffset;
 	maxProjZ += vpZOffset;
 	// Of the vertices themselves, without what clipping makes.
 	const float minVertexZ = minProjZ, maxVertexZ = maxProjZ;
-	const bool clipsNear = depthClip && AnyCompareBitsSet(anyBehindNear);
+	const bool clipsNear = depthClip && anyBehindNearBits;
 	// Where clipping puts the vertices it makes (z = -w).
 	const float nearZ = vpZOffset - gstate.getViewportZScale();
 	if (clipsNear) {
@@ -547,7 +667,7 @@ static bool TestBoundingBoxFast(const float *cullMatrix, const void *vdata, cons
 	}
 
 	ClipInfoFlags flags = ClipInfoFlags::Valid;
-	if (gstate_c.Use(GPU_USE_SCREEN_LINEAR_COLOR) && !AnyCompareBitsSet(anyBehindNear)) {
+	if (gstate_c.Use(GPU_USE_SCREEN_LINEAR_COLOR) && !anyBehindNearBits) {
 		flags |= ClipInfoFlags::NoNearClip;
 	}
 
@@ -582,10 +702,10 @@ static bool TestBoundingBoxFast(const float *cullMatrix, const void *vdata, cons
 	// transform made those depth tests fail on PowerVR. What it can't clip is left to the clip distance.
 	const bool cpuCulls = cpuCullSupported && !gpuDoesZ && (!clipPlanesDoIt || correctCullAfterClip) && gstate.isDepthClipEnabled() && (gstate_c.Use(GPU_USE_CLIP_DISTANCE) || CpuCanClipAll());
 	if (cpuCulls) {
-		if (AnyCompareBitsSet(anyOutsideZ)) {
+		if (anyOutsideZBits) {
 			flags |= ClipInfoFlags::CpuCull;
 		}
-	} else if (AnyCompareBitsSet(anyOutsideZ) && !gpuDoesZ) {
+	} else if (anyOutsideZBits && !gpuDoesZ) {
 		// Some vertices were outside the Z clipping planes. Clip againt Z=-W in software (and do culling, too).
 		// Without cull distances the shader can't cull, and triangles entirely beyond the far plane would be
 		// depth clamped and drawn (the stands over the pitch in FIFA Soccer). Without clip distances it can't
@@ -715,6 +835,7 @@ void DrawEngineCommon::CheckSkinnedMinMaxZ(bool useHWTransform) {
 }
 
 bool DrawEngineCommon::TestBoundingBoxFast(const float *cullMatrix, const void *vdata, const void *idata, int vertexCount, const VertexDecoder *dec, u32 vertType, ClipInfoFlags *flags, bool cpuCullSupported) {
+	WIIU_PERF(WPS_BBOX);
 	// Although this may lead to drawing that shouldn't happen, the viewport is more complex on VR.
 	// Let's always say objects are within bounds.
 	if (gstate_c.Use(GPU_USE_VIRTUAL_REALITY)) {
@@ -722,6 +843,7 @@ bool DrawEngineCommon::TestBoundingBoxFast(const float *cullMatrix, const void *
 	} else if (vertexCount == 0) {
 		return false;
 	}
+	WIIU_PERF_ADD(g_wiiuPerfBboxVerts, vertexCount);
 
 	// Dispatching like this is a bit ugly, but we want to avoid every possible overhead *inside* TestBoundingBoxFast.
 	// That said, I'm not 100% sure it's worth it..
@@ -772,6 +894,7 @@ bool DrawEngineCommon::TestBoundingBoxFast(const float *cullMatrix, const void *
 // 2D bounding box test against scissor. No indexing yet.
 // Only supports non-indexed draws with float positions. TODO: Add more float formats.
 bool DrawEngineCommon::TestBoundingBoxThrough(GEPrimitiveType prim, const void *vdata, const void *idata, int vertexCount, const VertexDecoder *dec, u32 vertType, int *bytesRead, ClipInfoFlags *flags, DrawnBounds *bounds) {
+	WIIU_PERF(WPS_BBOX);
 	// For through mode, we only check FlatZ.
 	*flags |= ClipInfoFlags::Valid;
 
@@ -1045,6 +1168,7 @@ DrawEngineCommon::CpuClip DrawEngineCommon::BeginCpuClip(bool useHWTransform) {
 }
 
 void DrawEngineCommon::DecodeClipCull(CpuClip *clip, GEPrimitiveType *prim, int *vertexCount, int *maxIndex, bool *useElements) {
+	WIIU_PERF(WPS_DECODE);
 	// In decoded_, not the push buffer, which is too slow to read back.
 	DecodeVerts(dec_, decoded_);
 	DecodeIndsAndGetData(prim, vertexCount, maxIndex, useElements, true);
@@ -1392,6 +1516,7 @@ void DrawEngineCommon::SkipPrim(GEPrimitiveType prim, int vertexCount, const Ver
 
 // vertTypeID is the vertex type but with the UVGen mode smashed into the top bits.
 bool DrawEngineCommon::SubmitPrim(const void *verts, const void *inds, GEPrimitiveType prim, int vertexCount, const VertexDecoder *dec, u32 vertTypeID, bool clockwise, int *bytesRead, ClipInfoFlags clipInfoFlags) {
+	WIIU_PERF(WPS_SUBMIT);
 	const GEPrimitiveType realPrim = prim != GE_PRIM_KEEP_PREVIOUS ? prim : (prevPrim_ == GE_PRIM_INVALID ? GE_PRIM_POINTS : prevPrim_);
 	const int expanded = ExpandedVertexCount(realPrim, vertexCount);
 	if (expanded > VERTEX_BUFFER_MAX) {
@@ -1540,6 +1665,7 @@ bool DrawEngineCommon::SubmitPrim(const void *verts, const void *inds, GEPrimiti
 }
 
 void DrawEngineCommon::DecodeVerts(const VertexDecoder *dec, u8 *dest) {
+	WIIU_PERF(WPS_DECODE);
 	const int numDrawVerts = numDrawVerts_;
 	if (!numDrawVerts) {
 		return;
@@ -1571,7 +1697,11 @@ void DrawEngineCommon::DecodeVerts(const VertexDecoder *dec, u8 *dest) {
 		} else {
 			// Decode the verts (and at the same time apply morphing/skinning). Simple.
 			const u8 *startPos = (const u8 *)dv.verts + indexLowerBound * dec->VertexSize();
+#if PPSSPP_PLATFORM(WIIU)
+			WiiUClaimLinesInside(decodedPos, (size_t)count * stride);
+#endif
 			dec->DecodeVerts(decodedPos, startPos, &dv.uvScale, count);
+			WIIU_PERF_ADD(g_wiiuPerfDecVerts, count);
 		}
 		numDecodedVerts += count;
 	}
@@ -1580,6 +1710,7 @@ void DrawEngineCommon::DecodeVerts(const VertexDecoder *dec, u8 *dest) {
 }
 
 int DrawEngineCommon::DecodeInds() {
+	WIIU_PERF(WPS_INDS);
 	// Note that this should be able to continue a partial decode - we don't necessarily start from zero here (although we do most of the time).
 
 	int i = decodeIndsCounter_;

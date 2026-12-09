@@ -16,6 +16,7 @@
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
 #include <algorithm>
+#include "Common/WiiUPerf.h"
 #include <sstream>
 #include <cmath>
 
@@ -382,6 +383,7 @@ void GetFramebufferHeuristicInputs(FramebufferHeuristicParams *params, const GES
 static void ApplyKillzoneFramebufferSplit(FramebufferHeuristicParams *params, int *drawing_width);
 
 VirtualFramebuffer *FramebufferManagerCommon::DoSetRenderFrameBuffer(FramebufferHeuristicParams &params, u32 skipDrawReason) {
+	WIIU_PERF(WPS_FBO);
 	gstate_c.Clean(DIRTY_FRAMEBUF);
 
 	// Collect all parameters. This whole function has really become a cesspool of heuristics...

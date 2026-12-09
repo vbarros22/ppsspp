@@ -16,6 +16,7 @@
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
 #include "ppsspp_config.h"
+#include "Common/WiiUPerf.h"
 
 #include <algorithm>
 
@@ -542,6 +543,7 @@ void TextureCacheCommon::UpdateMaxSeenV(TexCacheEntry *entry, bool throughMode) 
 }
 
 TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
+	WIIU_PERF(WPS_TEX);
 	u8 level = 0;
 	if (IsFakeMipmapChange()) {
 		level = std::max(0, gstate.getTexLevelOffset16() / 16);

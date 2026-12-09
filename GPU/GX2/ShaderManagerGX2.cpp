@@ -2,6 +2,7 @@
 // Licensed under GPL 2.0 or later, see the other GPU backends.
 
 #include <cstring>
+#include "Common/WiiUPerf.h"
 
 #include <gx2/mem.h>
 #include <gx2/enum.h>
@@ -158,6 +159,7 @@ void ShaderManagerGX2::ClearShaders() {
 }
 
 void ShaderManagerGX2::UpdateUniforms(bool useBufferedRendering, bool pixelMapped) {
+	WIIU_PERF(WPS_SHADER);
 	DirtyDepalForDraw(pixelMapped);
 	uint64_t dirty = gstate_c.GetDirtyUniforms();
 	if (dirty & DIRTY_BASE_UNIFORMS) {
@@ -206,6 +208,7 @@ void ShaderManagerGX2::BindUniforms(GX2NativeContext *native, GX2VertexShaderObj
 }
 
 void ShaderManagerGX2::GetShaders(int prim, u32 vertexType, GX2VertexShaderObj **vshader, GX2FragmentShaderObj **fshader, const ComputedPipelineState &pipelineState, bool useHWTransform, ClipInfoFlags clipInfoFlags) {
+	WIIU_PERF(WPS_SHADER);
 	VShaderID VSID;
 	FShaderID FSID;
 

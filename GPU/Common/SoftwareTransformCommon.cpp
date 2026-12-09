@@ -16,6 +16,8 @@
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
 #include <algorithm>
+#include "Common/WiiUCache.h"
+#include "Common/WiiUPerf.h"
 #include <cmath>
 
 #include "Common/CPUDetect.h"
@@ -159,6 +161,8 @@ static int SpriteDepalByte(const TransformedVertex &a, const TransformedVertex &
 }
 
 SoftwareTransformAction RunSoftwareTransform(SoftwareTransformParams &params, int prim, u32 vertType, const DecVtxFormat &decVtxFormat, int numDecodedVerts, int vertsSize, int vertexCount, u16 *&inds, int indsSize, SoftwareTransformResult *result) {
+	WIIU_PERF(WPS_SOFT);
+	WIIU_PERF_ADD(g_wiiuPerfSoftVerts, numDecodedVerts);
 	// These primitive are not handled.
 	_dbg_assert_(prim != GE_PRIM_KEEP_PREVIOUS && prim != GE_PRIM_TRIANGLE_FAN && prim != GE_PRIM_TRIANGLE_STRIP && prim != GE_PRIM_LINE_STRIP);
 
@@ -168,6 +172,9 @@ SoftwareTransformAction RunSoftwareTransform(SoftwareTransformParams &params, in
 	gstate_c.nextDepalLockedByte = 0;
 
 	TransformedVertex *transformed = params.transformed;
+#if PPSSPP_PLATFORM(WIIU)
+	WiiUClaimLinesInside(transformed, (size_t)numDecodedVerts * sizeof(TransformedVertex));
+#endif
 	VertexReader reader(params.decoded, decVtxFormat, vertType);
 	if (throughmode) {
 		const u32 materialAmbientRGBA = gstate.getMaterialAmbientRGBA();

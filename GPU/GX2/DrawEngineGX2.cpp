@@ -2,6 +2,8 @@
 // Licensed under GPL 2.0 or later, see the other GPU backends.
 
 #include <map>
+#include "Common/WiiUCache.h"
+#include "Common/WiiUPerf.h"
 #include <algorithm>
 #include <cstring>
 
@@ -252,6 +254,7 @@ GX2FetchShader *DrawEngineGX2::GetFetchShader(GX2VertexShaderObj *vs, const DecV
 }
 
 void DrawEngineGX2::ApplyDrawState(int prim) {
+	WIIU_PERF(WPS_STATE);
 	if (!gstate_c.IsDirty(DIRTY_BLEND_STATE | DIRTY_TEXTURE_IMAGE | DIRTY_TEXTURE_PARAMS | DIRTY_VIEWPORTSCISSOR_STATE | DIRTY_RASTER_STATE | DIRTY_DEPTHSTENCIL_STATE)) {
 		return;
 	}
@@ -396,6 +399,7 @@ void DrawEngineGX2::ApplyDrawState(int prim) {
 
 // Sets every register the draws depend on: thin3d's own draws in between change them.
 void DrawEngineGX2::ApplyDrawStateLate(bool applyStencilRef, uint8_t stencilRef) {
+	WIIU_PERF(WPS_STATE);
 	const State &s = state_;
 	if (gstate_c.IsDirty(DIRTY_VIEWPORTSCISSOR_STATE)) {
 		// Through thin3d, which flips the viewport and remembers both for its RestoreState.
@@ -431,25 +435,36 @@ void DrawEngineGX2::ApplyDrawStateLate(bool applyStencilRef, uint8_t stencilRef)
 }
 
 bool DrawEngineGX2::DrawNative(GX2VertexShaderObj *vs, void *fsPtr, GX2FetchShader *fetch, int prim, const void *verts, int vertsSize, int stride, const u16 *inds, int count) {
+	WIIU_PERF(WPS_DRAW);
 	GX2FragmentShaderObj *fs = (GX2FragmentShaderObj *)fsPtr;
 	if (!fetch || vertsSize <= 0 || count <= 0)
 		return false;
 
-	uint8_t *v = native_->AllocScratch(vertsSize, GX2_VERTEX_BUFFER_ALIGNMENT);
-	memcpy(v, verts, vertsSize);
-	GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, v, (uint32_t)vertsSize);
+	uint8_t *v;
 	uint16_t *ind = nullptr;
-	if (inds) {
-		ind = (uint16_t *)native_->AllocScratch(count * sizeof(u16), 64);
-		memcpy(ind, inds, count * sizeof(u16));
-		GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, ind, (uint32_t)(count * sizeof(u16)));
+	{
+		WIIU_PERF(WPS_COPY);
+		v = native_->AllocScratch(vertsSize, GX2_VERTEX_BUFFER_ALIGNMENT);
+		WiiUCopyToFreshLines(v, verts, vertsSize);
+		GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, v, (uint32_t)vertsSize);
+		if (inds) {
+			ind = (uint16_t *)native_->AllocScratch(count * sizeof(u16), 64);
+			WiiUCopyToFreshLines(ind, inds, count * sizeof(u16));
+			GX2Invalidate(GX2_INVALIDATE_MODE_CPU_ATTRIBUTE_BUFFER, ind, (uint32_t)(count * sizeof(u16)));
+		}
+#if PPSSPP_PLATFORM(WIIU)
+		g_wiiuPerfVerts += vertsSize + (inds ? count * 2 : 0);
+#endif
 	}
 
 	GX2SetShaderMode(GX2_SHADER_MODE_UNIFORM_BLOCK);
 	GX2SetFetchShader(fetch);
 	GX2SetVertexShader(vs->shader);
 	GX2SetPixelShader(fs->shader);
-	shaderManager_->BindUniforms(native_, vs, fs);
+	{
+		WIIU_PERF(WPS_UNIF);
+		shaderManager_->BindUniforms(native_, vs, fs);
+	}
 	for (int i = 0; i < 3; i++) {
 		const int loc = fs->samplerLocation[i];
 		if (loc < 0)
@@ -478,6 +493,7 @@ void DrawEngineGX2::Flush() {
 		return;
 	}
 	PROFILE_THIS_SCOPE("flush");
+	WIIU_PERF(WPS_FLUSH);
 
 	GEPrimitiveType prim = prevPrim_;
 

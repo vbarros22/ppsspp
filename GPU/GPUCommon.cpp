@@ -1,4 +1,5 @@
 #include "ppsspp_config.h"
+#include "Common/WiiUPerf.h"
 
 #include <algorithm>  // std::remove
 
@@ -946,6 +947,7 @@ inline void GPUCommon::UpdateState(GPURunState state) {
 
 // This is now called when coreState == CORE_RUNNING_GE, in addition to from the various sceGe commands.
 DLResult GPUCommon::ProcessDLQueue() {
+	WIIU_PERF(WPS_GE);
 	struct PerfTimer {
 		double start = time_now_d();
 		~PerfTimer() { g_perfGeSec += time_now_d() - start; }
@@ -3014,3 +3016,36 @@ void GPUCommon::UpdateMatrixProducts() {
 	// It's just a bit operation, cheaper to clean all three together.
 	gstate_c.Clean(DIRTY_WORLD_VIEW_PROJ_MATRIX | DIRTY_VIEW_PROJ_MATRIX | DIRTY_CULL_MATRIX);
 }
+
+#if PPSSPP_PLATFORM(WIIU)
+int64_t g_wiiuPerf[WPS_COUNT];
+int g_wiiuPerfCount[WPS_COUNT];
+int g_wiiuPerfCur = WPS_OUTSIDE;
+int64_t g_wiiuPerfMark = 0;
+int g_wiiuPerfVerts = 0;
+int g_wiiuPerfDecVerts, g_wiiuPerfBboxVerts, g_wiiuPerfSoftVerts;
+
+void WiiUPerfLog(int flips) {
+	static const char *const names[WPS_COUNT] = {
+		"outside", "GE", "prim", "fbo", "bbox", "submit", "flush", "decode", "inds", "tex", "state", "shader", "soft", "draw", "spline", "copy", "unif",
+	};
+	if (flips > 0) {
+		const double ticksPerMs = (double)OSTimerClockSpeed / 1000.0;
+		char buf[512];
+		int pos = 0;
+		for (int i = WPS_GE; i < WPS_COUNT; i++) {
+			pos += snprintf(buf + pos, sizeof(buf) - pos, " %s %0.1f/%d", names[i], (double)g_wiiuPerf[i] / ticksPerMs / flips, g_wiiuPerfCount[i] / flips);
+			if (pos >= (int)sizeof(buf))
+				break;
+		}
+		NOTICE_LOG(Log::G3D, "Perf GE stages per flip (ms/calls):%s, copied %d KB, verts decoded %d bbox %d soft %d", buf, g_wiiuPerfVerts / 1024 / flips,
+			g_wiiuPerfDecVerts / flips, g_wiiuPerfBboxVerts / flips, g_wiiuPerfSoftVerts / flips);
+	}
+	for (int i = 0; i < WPS_COUNT; i++) {
+		g_wiiuPerf[i] = 0;
+		g_wiiuPerfCount[i] = 0;
+	}
+	g_wiiuPerfVerts = 0;
+	g_wiiuPerfDecVerts = g_wiiuPerfBboxVerts = g_wiiuPerfSoftVerts = 0;
+}
+#endif

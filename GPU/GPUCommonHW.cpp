@@ -1,4 +1,5 @@
 #include "Common/Profiler/Profiler.h"
+#include "Common/WiiUPerf.h"
 
 #include "Common/GPU/thin3d.h"
 #include "Common/Serialize/Serializer.h"
@@ -881,6 +882,7 @@ static DrawnBounds ScissorBounds() {
 }
 
 void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
+	WIIU_PERF(WPS_PRIM);
 	// This drives all drawing. All other state we just buffer up, then we apply it only
 	// when it's time to draw. As most PSP games set state redundantly ALL THE TIME, this is a huge optimization.
 
@@ -1346,6 +1348,7 @@ bail:
 }
 
 void GPUCommonHW::Execute_Bezier(u32 op, u32 diff) {
+	WIIU_PERF(WPS_SPLINE);
 	UpdateMatrixProducts();
 
 	// We don't dirty on normal changes anymore as we prescale, but it's needed for splines/bezier.
@@ -1427,6 +1430,7 @@ void GPUCommonHW::Execute_Bezier(u32 op, u32 diff) {
 }
 
 void GPUCommonHW::Execute_Spline(u32 op, u32 diff) {
+	WIIU_PERF(WPS_SPLINE);
 	UpdateMatrixProducts();
 
 	// We don't dirty on normal changes anymore as we prescale, but it's needed for splines/bezier.

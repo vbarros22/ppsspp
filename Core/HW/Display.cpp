@@ -16,6 +16,7 @@
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
 #include <atomic>
+#include "Common/WiiUPerf.h"
 #include <algorithm>
 #include <cmath>
 #include <mutex>
@@ -130,6 +131,9 @@ static void LogPerfSplit(double now) {
 		g_perfVsyncWaitSec * perFlip, g_perfSleepSec * perFlip);
 #if PPSSPP_ARCH(POWERPC)
 	MIPSComp::LogGenericIRStats();
+#endif
+#if PPSSPP_PLATFORM(WIIU)
+	WiiUPerfLog(flips);
 #endif
 	perfLastTime = now;
 	perfLastFlips = actualFlips;
