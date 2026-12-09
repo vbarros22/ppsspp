@@ -20,3 +20,11 @@ void VtxDec_Tu16_C4444_Ps16_NoPrescale(const u8 *srcp, u8 *dstp, int count, cons
 // Skins in the decoder, so not for callerSkins.
 void VtxDec_W1float_Tu8_C4444_Ns8_Pfloat(const u8 *srcp, u8 *dstp, int count, const UVScale *uvScaleOffset);
 void VtxDec_W1float_Tu8_C4444_Ns8_Pfloat_NoPrescale(const u8 *srcp, u8 *dstp, int count, const UVScale *uvScaleOffset);
+
+#if PPSSPP_PLATFORM(WIIU) || defined(WIIU_VTXDEC_TEST)
+// Scalar versions for the Wii U. The decoded layout is u, v (float), color (RGBA bytes), x, y, z (float).
+void VtxDecWiiU_Tu8_C5551_Ps16(const u8 *srcp, u8 *dstp, int count, const UVScale *uvScaleOffset);
+void VtxDecWiiU_Tu8_C5551_Ps16_NoPrescale(const u8 *srcp, u8 *dstp, int count, const UVScale *uvScaleOffset);
+void VtxDecWiiU_Tu16_C4444_Ps16(const u8 *srcp, u8 *dstp, int count, const UVScale *uvScaleOffset);
+void VtxDecWiiU_Tu16_C4444_Ps16_NoPrescale(const u8 *srcp, u8 *dstp, int count, const UVScale *uvScaleOffset);
+#endif

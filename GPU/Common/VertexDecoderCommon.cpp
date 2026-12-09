@@ -1398,6 +1398,24 @@ void VertexDecoder::SetVertexType(u32 fmt, const VertexDecoderOptions &options, 
 
 	_assert_msg_(decFmt.uvfmt == DEC_FLOAT_2 || decFmt.uvfmt == DEC_NONE, "Reader only supports float UV");
 
+#if PPSSPP_PLATFORM(WIIU) || defined(WIIU_VTXDEC_TEST)
+	{
+		// Indexed or not, the vertices are the same.
+		const uint32_t vtype = fmt_ & 0x00FFFFFF & ~GE_VTYPE_IDX_MASK;
+		const GETexMapMode uvGenMode = VertTypeIDUVGenMode(fmt_);
+		const bool prescale = uvGenMode == GE_TEXMAP_TEXTURE_COORDS || uvGenMode == GE_TEXMAP_UNKNOWN;
+		// The layout they write: u, v, color, x, y, z.
+		const bool layout = decFmt.uvfmt == DEC_FLOAT_2 && decFmt.uvoff == 0 && decFmt.c0off == 8 && decFmt.posoff == 12 && decFmt.stride == 24;
+		if (layout && size == 10 && vtype == (GE_VTYPE_TC_8BIT | GE_VTYPE_COL_5551 | GE_VTYPE_POS_16BIT)) {
+			jitted_ = prescale ? &VtxDecWiiU_Tu8_C5551_Ps16 : &VtxDecWiiU_Tu8_C5551_Ps16_NoPrescale;
+			return;
+		} else if (layout && size == 12 && vtype == (GE_VTYPE_TC_16BIT | GE_VTYPE_COL_4444 | GE_VTYPE_POS_16BIT)) {
+			jitted_ = prescale ? &VtxDecWiiU_Tu16_C4444_Ps16 : &VtxDecWiiU_Tu16_C4444_Ps16_NoPrescale;
+			return;
+		}
+	}
+#endif
+
 	// Only use the handwritten decoders if we have SSE or NEON. Don't want to use these on RISC-V, probably?
 #if PPSSPP_ARCH(ARM_NEON) || PPSSPP_ARCH(SSE2)
 	// See GetVertTypeID. The UV generation modes that don't prescale UV convert it the same way with a

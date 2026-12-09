@@ -6,6 +6,10 @@
 
 #include "Common/Math/CrossSIMD.h"
 #include "Common/Math/SIMDHeaders.h"
+#include "GPU/Common/VertexDecoderHandwritten.h"
+
+#include <algorithm>
+#include <cstring>
 
 // Candidates for hand-writing
 // (found using our custom Very Sleepy).
@@ -559,3 +563,89 @@ void VtxDec_W1float_Tu8_C4444_Ns8_Pfloat(const u8 *srcp, u8 *dstp, int count, co
 void VtxDec_W1float_Tu8_C4444_Ns8_Pfloat_NoPrescale(const u8 *srcp, u8 *dstp, int count, const UVScale *uvScaleOffset) {
 	DecodeW1float_Tu8_C4444_Ns8_Pfloat<false>(srcp, dstp, count, uvScaleOffset);
 }
+
+#if PPSSPP_PLATFORM(WIIU) || defined(WIIU_VTXDEC_TEST)
+
+// For the Wii U, which has no SIMD for these and no instruction to move a value from an integer register to a
+// float one: converting a little-endian or integer field to float goes through memory, and reading it back right
+// after storing it stalls. So each chunk is first unpacked with integer instructions only (into the bits of the
+// doubles 2^52 + 2^31 + v, which converts exactly), and only then converted, in a second pass. The results are
+// the steps' (Step_TcU8Prescale or Step_TcU16Prescale, Step_Color5551/4444, Step_PosS16).
+template <int tcBytes, int colFmt, bool prescale>
+static void DecodeWiiU_T_C16_Ps16(const u8 *srcp, u8 *dstp, int count, const UVScale *uvScaleOffset) {
+	struct OutVtx {
+		float u, v;
+		u32_le col;
+		float pos[3];
+	};
+	const int inSize = tcBytes * 2 + 2 + 6;
+	OutVtx *dst = (OutVtx *)dstp;
+	const UVScale uv = *uvScaleOffset;
+	const float uvDiv = tcBytes == 1 ? (1.0f / 128.0f) : (g_DoubleTextureCoordinates ? (1.0f / 16384.0f) : (1.0f / 32768.0f));
+	const double magic = 4503601774854144.0;
+	u32 alpha = 0xFFFF;
+
+	enum { CHUNK = 32 };
+	u64 bits[CHUNK * 5];
+	for (int base = 0; base < count; base += CHUNK) {
+		const int n = std::min((int)CHUNK, count - base);
+		const u8 *src = srcp + base * inSize;
+		for (int k = 0; k < n; k++, src += inSize) {
+			u32 tu, tv;
+			if (tcBytes == 1) {
+				tu = src[0];
+				tv = src[1];
+			} else {
+				tu = ((const u16_le *)src)[0];
+				tv = ((const u16_le *)src)[1];
+			}
+			const u16 col = *(const u16_le *)(src + tcBytes * 2);
+			const s16_le *pos = (const s16_le *)(src + tcBytes * 2 + 2);
+			alpha &= col;
+			dst[base + k].col = colFmt == GE_VTYPE_COL_5551 ? RGBA5551ToRGBA8888(col) : RGBA4444ToRGBA8888(col);
+			u64 *b = &bits[k * 5];
+			b[0] = (0x43300000ULL << 32) | (tu ^ 0x80000000);
+			b[1] = (0x43300000ULL << 32) | (tv ^ 0x80000000);
+			b[2] = (0x43300000ULL << 32) | ((u32)(s32)pos[0] ^ 0x80000000);
+			b[3] = (0x43300000ULL << 32) | ((u32)(s32)pos[1] ^ 0x80000000);
+			b[4] = (0x43300000ULL << 32) | ((u32)(s32)pos[2] ^ 0x80000000);
+		}
+		for (int k = 0; k < n; k++) {
+			double d[5];
+			memcpy(d, &bits[k * 5], sizeof(d));
+			OutVtx &o = dst[base + k];
+			const float u = (float)(d[0] - magic) * uvDiv;
+			const float v = (float)(d[1] - magic) * uvDiv;
+			o.u = prescale ? PrescaleUV(u, uv.uScale, uv.uOff) : u;
+			o.v = prescale ? PrescaleUV(v, uv.vScale, uv.vOff) : v;
+			o.pos[0] = (float)(d[2] - magic) * (1.0f / 32768.0f);
+			o.pos[1] = (float)(d[3] - magic) * (1.0f / 32768.0f);
+			o.pos[2] = (float)(d[4] - magic) * (1.0f / 32768.0f);
+		}
+	}
+
+	if (colFmt == GE_VTYPE_COL_5551) {
+		if (!((alpha >> 15) & 1))
+			gstate_c.vertexFullAlpha = false;
+	} else {
+		if ((alpha >> 12) != 0xF)
+			gstate_c.vertexFullAlpha = false;
+	}
+}
+
+// GTA: Liberty City Stories and Vice City Stories.
+void VtxDecWiiU_Tu8_C5551_Ps16(const u8 *srcp, u8 *dstp, int count, const UVScale *uvScaleOffset) {
+	DecodeWiiU_T_C16_Ps16<1, GE_VTYPE_COL_5551, true>(srcp, dstp, count, uvScaleOffset);
+}
+void VtxDecWiiU_Tu8_C5551_Ps16_NoPrescale(const u8 *srcp, u8 *dstp, int count, const UVScale *uvScaleOffset) {
+	DecodeWiiU_T_C16_Ps16<1, GE_VTYPE_COL_5551, false>(srcp, dstp, count, uvScaleOffset);
+}
+// Dissidia, Killzone: Liberation, Gods Eater Burst.
+void VtxDecWiiU_Tu16_C4444_Ps16(const u8 *srcp, u8 *dstp, int count, const UVScale *uvScaleOffset) {
+	DecodeWiiU_T_C16_Ps16<2, GE_VTYPE_COL_4444, true>(srcp, dstp, count, uvScaleOffset);
+}
+void VtxDecWiiU_Tu16_C4444_Ps16_NoPrescale(const u8 *srcp, u8 *dstp, int count, const UVScale *uvScaleOffset) {
+	DecodeWiiU_T_C16_Ps16<2, GE_VTYPE_COL_4444, false>(srcp, dstp, count, uvScaleOffset);
+}
+
+#endif
