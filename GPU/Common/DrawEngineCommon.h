@@ -361,6 +361,8 @@ protected:
 	std::vector<u8> vertClass_;
 	std::vector<float> clipPos_;
 	std::vector<u16> clipInds_;
+	// Set by ClipCullPrims when it left a triangle crossing the near plane for the GPU to clip.
+	bool gpuNearClipNeeded_ = false;
 	std::vector<u8> cpuLitDone_;
 	// Per original vertex, its colors when lit on the CPU, for the vertices clipping makes from it.
 	std::vector<u32> cpuLitColors_;

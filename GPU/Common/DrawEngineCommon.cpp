@@ -743,9 +743,13 @@ ClipInfoFlags DrawEngineCommon::UncheckedClipInfoFlags() {
 		return flags;
 	}
 	// Hardware depth clamp and clip planes are always on for these, so do the same with the fallbacks.
+	// Not on the Wii U, which clamps by turning off Z clipping: nothing has checked these draws for vertices behind
+	// the near plane, which would then be drawn unclipped (streaks across Dissidia's screen).
+#if !PPSSPP_PLATFORM(WIIU)
 	if (needFragmentDepthClamp() && !gstate_c.Use(GPU_USE_DEPTH_CLAMP)) {
 		flags |= ClipInfoFlags::Valid | ClipInfoFlags::DepthClampFragment;
 	}
+#endif
 	if (needFragmentMinMaxClipping() && !gstate_c.Use(GPU_USE_CLIP_DISTANCE)) {
 		// The discard costs fill rate (a quarter of the frame in Tekken 6 at 4x on Mali), and skinned draws are
 		// rarely past the range, so they're checked once decoded. Morphed ones are rare, and keep it.
@@ -1209,6 +1213,7 @@ int DrawEngineCommon::ClipCullPrims(GEPrimitiveType prim, u8 *verts, const DecVt
 	const float *m = gstate_c.worldviewproj;
 	const int stride = fmt.stride;
 	const int origVerts = *numVerts;
+	gpuNearClipNeeded_ = false;
 	// Grown, never shrunk, so they aren't cleared every time.
 	if (clipPos_.size() < origVerts * 4) {
 		clipPos_.resize(origVerts * 4);
@@ -1392,6 +1397,7 @@ int DrawEngineCommon::ClipCullPrims(GEPrimitiveType prim, u8 *verts, const DecVt
 			// Leave the clipping to the GPU, culling only if every part would be culled: b is in both halves.
 			if (!(numOutside == 1 ? madeOutside[1] : (madeOutside[0] || madeOutside[1]))) {
 				emit(tri);
+				gpuNearClipNeeded_ = true;
 			}
 			continue;
 		}

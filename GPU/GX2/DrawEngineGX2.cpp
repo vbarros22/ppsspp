@@ -540,6 +540,11 @@ void DrawEngineGX2::Flush() {
 		bool useElements;
 		if (cpuClip.active) {
 			DecodeClipCull(&cpuClip, &prim, &vertexCount, &maxIndex, &useElements);
+			if (hwDepthClamp && gpuNearClipNeeded_) {
+				// Lit triangles crossing the near plane are left to the GPU (no CPU lit stream here), which only
+				// clips them with Z clipping on, so the clamp gives way for this draw.
+				GX2SetRasterizerClipControlEx(TRUE, TRUE, TRUE);
+			}
 		} else {
 			DecodeVerts(dec_, decoded_);
 			DecodeIndsAndGetData(&prim, &vertexCount, &maxIndex, &useElements, false);
