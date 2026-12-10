@@ -22,6 +22,7 @@
 #include <mutex>
 #include <vector>
 #include <set>
+#include <unordered_map>
 
 #include "Common/CommonTypes.h"
 #include "GPU/Debugger/RecordFormat.h"
@@ -110,6 +111,8 @@ private:
 	std::vector<Command> commands;
 	std::vector<u32> lastRegisters;
 	std::vector<u32> lastTextures;
+	// Where each block EmitCommandWithRAM appended starts, by a hash of its contents (Wii U, see there).
+	std::unordered_multimap<u64, u32> emittedBlocks_;
 	std::set<u32> lastRenderTargets;
 	std::set<u32> readbackAddrs;
 

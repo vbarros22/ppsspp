@@ -46,6 +46,7 @@
 #include "GPU/Common/TextureDecoder.h"
 #include "GPU/Common/VertexDecoderCommon.h"
 #include "GPU/Debugger/Record.h"
+#include "ext/xxhash.h"
 #include "GPU/Debugger/RecordFormat.h"
 
 namespace GPURecord {
@@ -164,6 +165,7 @@ bool Recorder::BeginRecording() {
 	active = true;
 	guard.unlock();
 	lastTextures.clear();
+	emittedBlocks_.clear();
 	lastRenderTargets.clear();
 	readbackAddrs.clear();
 	targetWrites_.clear();
@@ -267,9 +269,11 @@ Path Recorder::WriteRecording() {
 #else
 	WriteCompressed(fp, commands.data(), commands.size() * sizeof(Command));
 #endif
+	NOTICE_LOG(Log::G3D, "Recording: command table written, writing %u KB of data", bufsz / 1024);
 	WriteCompressed(fp, pushbuf.data(), bufsz);
 
 	fclose(fp);
+	NOTICE_LOG(Log::G3D, "Recording: file closed");
 
 	return filename;
 }
@@ -361,9 +365,26 @@ Command Recorder::EmitCommandWithRAM(CommandType t, const void *p, u32 sz, u32 a
 		if (pushbuf.size() > NEAR_WINDOW) {
 			prev = mymemmem(pushbuf.data(), pushbuf.size() - NEAR_WINDOW, pushbuf.size(), (const u8 *)p, sz, align);
 		}
+#if PPSSPP_PLATFORM(WIIU)
+		// Searching the whole buffer for every draw's vertices and indices grows with the square of the frame,
+		// which took the Wii U minutes for a Dissidia frame (it looked hung). Look up the blocks appended before,
+		// by hash, instead: a block found only inside another one is stored again, which costs a little space.
+		const u64 hash = XXH3_64bits(p, sz) ^ ((u64)sz << 32);
+		if (!prev) {
+			auto range = emittedBlocks_.equal_range(hash);
+			for (auto it = range.first; it != range.second; ++it) {
+				const u32 off = it->second;
+				if ((off & (align - 1)) == 0 && off + sz <= pushbuf.size() && memcmp(pushbuf.data() + off, p, sz) == 0) {
+					prev = pushbuf.data() + off;
+					break;
+				}
+			}
+		}
+#else
 		if (!prev) {
 			prev = mymemmem(pushbuf.data(), 0, pushbuf.size(), (const u8 *)p, sz, align);
 		}
+#endif
 
 		if (prev) {
 			cmd.ptr = (u32)(prev - pushbuf.data());
@@ -379,6 +400,9 @@ Command Recorder::EmitCommandWithRAM(CommandType t, const void *p, u32 sz, u32 a
 				memset(pushbuf.data() + cmd.ptr - pad, 0, pad);
 			}
 			memcpy(pushbuf.data() + cmd.ptr, p, sz);
+#if PPSSPP_PLATFORM(WIIU)
+			emittedBlocks_.emplace(hash, cmd.ptr);
+#endif
 		}
 	}
 

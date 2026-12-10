@@ -16,6 +16,10 @@
 // http://code.google.com/p/dolphin-emu/
 
 #include "ppsspp_config.h"
+#include "Common/TimeUtil.h"
+#if PPSSPP_PLATFORM(WIIU)
+#include <unistd.h>
+#endif
 
 #if PPSSPP_PLATFORM(ANDROID)
 
@@ -350,6 +354,16 @@ void LogManager::LogLine(LogLevel level, Log type, const char *file, int line, c
 			fprintf(fp_, "%s %s %s", message.timestamp, message.header, message.msg.c_str());
 			// Is this really necessary to do every time? I guess to catch the last message before a crash..
 			fflush(fp_);
+#if PPSSPP_PLATFORM(WIIU)
+			// The SD card's file system only records the new length on a sync (or close), so after a hang that
+			// needs a power off, everything since the log was opened was lost. Sync at most every second.
+			static double lastSync = 0.0;
+			const double now = time_now_d();
+			if (now - lastSync >= 1.0) {
+				fsync(fileno(fp_));
+				lastSync = now;
+			}
+#endif
 		}
 	}
 
