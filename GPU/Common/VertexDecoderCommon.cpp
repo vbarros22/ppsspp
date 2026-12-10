@@ -1413,6 +1413,26 @@ void VertexDecoder::SetVertexType(u32 fmt, const VertexDecoderOptions &options, 
 			jitted_ = prescale ? &VtxDecWiiU_Tu16_C4444_Ps16 : &VtxDecWiiU_Tu16_C4444_Ps16_NoPrescale;
 			return;
 		}
+
+		// Skinned in the decoder, with float UV.
+		const int wt = (vtype & GE_VTYPE_WEIGHT_MASK) >> GE_VTYPE_WEIGHT_SHIFT;
+		const int col = (vtype & GE_VTYPE_COL_MASK) >> GE_VTYPE_COL_SHIFT;
+		const int nrm = (vtype & GE_VTYPE_NRM_MASK) >> GE_VTYPE_NRM_SHIFT;
+		const int pos = (vtype & GE_VTYPE_POS_MASK) >> GE_VTYPE_POS_SHIFT;
+		const bool plainSkin = skinInDecode && morphcount == 1 && (vtype & (GE_VTYPE_THROUGH_MASK | GE_VTYPE_MORPHCOUNT_MASK)) == 0 &&
+			(vtype & GE_VTYPE_TC_MASK) == GE_VTYPE_TC_FLOAT && (wt == 2 || wt == 3) && (nrm == 2 || nrm == 3) && (pos == 2 || pos == 3);
+		if (plainSkin) {
+			const WiiUVtxDecFunc func = WiiUSkinDecoderFor(wt, nweights, col, nrm, pos, prescale);
+			const WiiUSkinLayout l = WiiUSkinLayoutFor(wt, nweights, col, nrm, pos);
+			const bool inputMatches = weightoff == l.weightoff && tcoff == l.tcoff && (col == 0 || coloff == l.coloff) &&
+				nrmoff == l.nrmoff && posoff == l.posoff && size == l.size;
+			const bool outputMatches = decFmt.uvfmt == DEC_FLOAT_2 && decFmt.uvoff == 0 && (col == 0 ? decFmt.c0fmt == 0 : (decFmt.c0fmt == DEC_U8_4 && decFmt.c0off == l.decC0off)) &&
+				decFmt.nrmfmt == DEC_FLOAT_3 && decFmt.nrmoff == l.decNrmoff && decFmt.posoff == l.decPosoff && decFmt.stride == l.decStride;
+			if (func && inputMatches && outputMatches) {
+				jitted_ = func;
+				return;
+			}
+		}
 	}
 #endif
 

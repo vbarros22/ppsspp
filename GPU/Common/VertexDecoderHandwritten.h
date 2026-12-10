@@ -27,4 +27,13 @@ void VtxDecWiiU_Tu8_C5551_Ps16(const u8 *srcp, u8 *dstp, int count, const UVScal
 void VtxDecWiiU_Tu8_C5551_Ps16_NoPrescale(const u8 *srcp, u8 *dstp, int count, const UVScale *uvScaleOffset);
 void VtxDecWiiU_Tu16_C4444_Ps16(const u8 *srcp, u8 *dstp, int count, const UVScale *uvScaleOffset);
 void VtxDecWiiU_Tu16_C4444_Ps16_NoPrescale(const u8 *srcp, u8 *dstp, int count, const UVScale *uvScaleOffset);
+
+// Skinned formats with float UV. wt: 2 = u16 weights, 3 = float. col: 0 none, 4 = 565, 7 = 8888. nrm, pos: 2 = s16, 3 = float.
+struct WiiUSkinLayout {
+	int weightoff, tcoff, coloff, nrmoff, posoff, size;
+	int decC0off, decNrmoff, decPosoff, decStride;
+};
+typedef void (*WiiUVtxDecFunc)(const u8 *srcp, u8 *dstp, int count, const UVScale *uvScaleOffset);
+WiiUSkinLayout WiiUSkinLayoutFor(int wt, int nw, int col, int nrm, int pos);
+WiiUVtxDecFunc WiiUSkinDecoderFor(int wt, int nw, int col, int nrm, int pos, bool prescale);
 #endif

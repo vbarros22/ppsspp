@@ -7,6 +7,7 @@
 #include "Common/Math/CrossSIMD.h"
 #include "Common/Math/SIMDHeaders.h"
 #include "GPU/Common/VertexDecoderHandwritten.h"
+#include "GPU/Math3D.h"
 
 #include <algorithm>
 #include <cstring>
@@ -646,6 +647,160 @@ void VtxDecWiiU_Tu16_C4444_Ps16(const u8 *srcp, u8 *dstp, int count, const UVSca
 }
 void VtxDecWiiU_Tu16_C4444_Ps16_NoPrescale(const u8 *srcp, u8 *dstp, int count, const UVScale *uvScaleOffset) {
 	DecodeWiiU_T_C16_Ps16<2, GE_VTYPE_COL_4444, false>(srcp, dstp, count, uvScaleOffset);
+}
+
+
+// Skinned formats (Hajime no Ippo's boxers, and other games' characters): weights (u16 or float), float UV, an
+// optional color (565 or 8888), normal and position (s16 or float). Skinned like the steps: ComputeSkinMatrix's
+// scalar sum, then Vec3ByMatrix43()/Norm3ByMatrix43(). Fields unpacked with integer instructions first, as above.
+static inline int WiiUAlignUp(int v, int a) { return (v + a - 1) & ~(a - 1); }
+
+WiiUSkinLayout WiiUSkinLayoutFor(int wt, int nw, int col, int nrm, int pos) {
+	WiiUSkinLayout l{};
+	const int wsize = wt == 2 ? 2 : 4;
+	int off = 0;
+	int biggest = wsize;
+	l.weightoff = 0;
+	off = nw * wsize;
+	off = WiiUAlignUp(off, 4);
+	l.tcoff = off;
+	off += 8;
+	biggest = std::max(biggest, 4);
+	if (col) {
+		const int csize = col == 7 ? 4 : 2;
+		off = WiiUAlignUp(off, csize);
+		l.coloff = off;
+		off += csize;
+	}
+	const int nsize = nrm == 3 ? 4 : 2;
+	off = WiiUAlignUp(off, nsize);
+	l.nrmoff = off;
+	off += nsize * 3;
+	const int psize = pos == 3 ? 4 : 2;
+	off = WiiUAlignUp(off, psize);
+	l.posoff = off;
+	off += psize * 3;
+	l.size = WiiUAlignUp(off, biggest);
+	// Decoded: UV, color, normal (float), position (float).
+	int d = 8;
+	l.decC0off = col ? d : 0;
+	if (col)
+		d += 4;
+	l.decNrmoff = d;
+	d += 12;
+	l.decPosoff = d;
+	d += 12;
+	l.decStride = d;
+	return l;
+}
+
+template <int WT, int NW, int COL, int NRM, int POS, bool prescale>
+static void DecodeWiiU_Skin(const u8 *srcp, u8 *dstp, int count, const UVScale *uvScaleOffset) {
+	static const WiiUSkinLayout L = WiiUSkinLayoutFor(WT, NW, COL, NRM, POS);
+	const UVScale uv = *uvScaleOffset;
+	const double magic = 4503601774854144.0;
+	// Per vertex: NW weights, 2 UV, 3 normal, 3 position, as float bits or the bits of exact doubles.
+	enum { CHUNK = 16, FIELDS = NW + 8 };
+	u32 fbits[CHUNK * FIELDS];
+	u64 dbits[CHUNK * FIELDS];
+	bool fullAlpha = true;
+
+	for (int base = 0; base < count; base += CHUNK) {
+		const int n = std::min((int)CHUNK, count - base);
+		for (int k = 0; k < n; k++) {
+			const u8 *src = srcp + (base + k) * L.size;
+			u8 *dst = dstp + (base + k) * L.decStride;
+			u32 *fb = &fbits[k * FIELDS];
+			u64 *db = &dbits[k * FIELDS];
+			for (int j = 0; j < NW; j++) {
+				if (WT == 2)
+					db[j] = (0x43300000ULL << 32) | ((u32)((const u16_le *)(src + L.weightoff))[j] ^ 0x80000000);
+				else
+					fb[j] = ((const u32_le *)(src + L.weightoff))[j];
+			}
+			fb[NW + 0] = ((const u32_le *)(src + L.tcoff))[0];
+			fb[NW + 1] = ((const u32_le *)(src + L.tcoff))[1];
+			if (COL == 7) {
+				const u8 *c = src + L.coloff;
+				if (c[3] != 255)
+					fullAlpha = false;
+				memcpy(dst + L.decC0off, c, 4);
+			} else if (COL == 4) {
+				*(u32_le *)(dst + L.decC0off) = RGB565ToRGBA8888(*(const u16_le *)(src + L.coloff));
+			}
+			for (int c = 0; c < 3; c++) {
+				if (NRM == 3)
+					fb[NW + 2 + c] = ((const u32_le *)(src + L.nrmoff))[c];
+				else
+					db[NW + 2 + c] = (0x43300000ULL << 32) | ((u32)(s32)((const s16_le *)(src + L.nrmoff))[c] ^ 0x80000000);
+				if (POS == 3)
+					fb[NW + 5 + c] = ((const u32_le *)(src + L.posoff))[c];
+				else
+					db[NW + 5 + c] = (0x43300000ULL << 32) | ((u32)(s32)((const s16_le *)(src + L.posoff))[c] ^ 0x80000000);
+			}
+		}
+		for (int k = 0; k < n; k++) {
+			u8 *dst = dstp + (base + k) * L.decStride;
+			const u32 *fb = &fbits[k * FIELDS];
+			const u64 *db = &dbits[k * FIELDS];
+			auto asFloat = [](u32 bits) { float f; memcpy(&f, &bits, 4); return f; };
+			auto fromInt = [&](u64 bits) { double d; memcpy(&d, &bits, 8); return (float)(d - magic); };
+
+			// ComputeSkinMatrix(), the scalar version.
+			float skin[12] = {};
+			for (int j = 0; j < NW; j++) {
+				const float w = WT == 2 ? fromInt(db[j]) * (1.0f / 32768.0f) : asFloat(fb[j]);
+				const float *bone = &gstate.boneMatrix[j * 12];
+				if (w != 0.0f) {
+					for (int i = 0; i < 12; i++)
+						skin[i] += w * bone[i];
+				}
+			}
+
+			float *uvOut = (float *)dst;
+			const float u = asFloat(fb[NW + 0]), v = asFloat(fb[NW + 1]);
+			uvOut[0] = prescale ? PrescaleUV(u, uv.uScale, uv.uOff) : u;
+			uvOut[1] = prescale ? PrescaleUV(v, uv.vScale, uv.vOff) : v;
+
+			float fn[3], fp[3];
+			for (int c = 0; c < 3; c++) {
+				fn[c] = NRM == 3 ? asFloat(fb[NW + 2 + c]) : fromInt(db[NW + 2 + c]) * (1.0f / 32768.0f);
+				fp[c] = POS == 3 ? asFloat(fb[NW + 5 + c]) : fromInt(db[NW + 5 + c]) * (1.0f / 32768.0f);
+			}
+			Norm3ByMatrix43((float *)(dst + L.decNrmoff), fn, skin);
+			Vec3ByMatrix43((float *)(dst + L.decPosoff), fp, skin);
+		}
+	}
+	if (!fullAlpha)
+		gstate_c.vertexFullAlpha = false;
+}
+
+#define WIIU_SKIN_FAMILY(WT, COL, NRM, POS) \
+	{ { &DecodeWiiU_Skin<WT, 1, COL, NRM, POS, true>, &DecodeWiiU_Skin<WT, 2, COL, NRM, POS, true>, &DecodeWiiU_Skin<WT, 3, COL, NRM, POS, true>, &DecodeWiiU_Skin<WT, 4, COL, NRM, POS, true>, \
+	    &DecodeWiiU_Skin<WT, 5, COL, NRM, POS, true>, &DecodeWiiU_Skin<WT, 6, COL, NRM, POS, true>, &DecodeWiiU_Skin<WT, 7, COL, NRM, POS, true>, &DecodeWiiU_Skin<WT, 8, COL, NRM, POS, true> }, \
+	  { &DecodeWiiU_Skin<WT, 1, COL, NRM, POS, false>, &DecodeWiiU_Skin<WT, 2, COL, NRM, POS, false>, &DecodeWiiU_Skin<WT, 3, COL, NRM, POS, false>, &DecodeWiiU_Skin<WT, 4, COL, NRM, POS, false>, \
+	    &DecodeWiiU_Skin<WT, 5, COL, NRM, POS, false>, &DecodeWiiU_Skin<WT, 6, COL, NRM, POS, false>, &DecodeWiiU_Skin<WT, 7, COL, NRM, POS, false>, &DecodeWiiU_Skin<WT, 8, COL, NRM, POS, false> } }
+
+struct WiiUSkinFamily {
+	int wt, col, nrm, pos;
+	WiiUVtxDecFunc funcs[2][8];
+};
+
+static const WiiUSkinFamily g_wiiuSkinFamilies[] = {
+	{ 2, 0, 2, 2, WIIU_SKIN_FAMILY(2, 0, 2, 2) },  // u16 weights, float UV, s16 normal and position (Ippo)
+	{ 2, 7, 2, 2, WIIU_SKIN_FAMILY(2, 7, 2, 2) },  // the same with an 8888 color (Ippo)
+	{ 3, 7, 3, 3, WIIU_SKIN_FAMILY(3, 7, 3, 3) },  // all float, 8888 color (Ippo)
+	{ 3, 0, 3, 3, WIIU_SKIN_FAMILY(3, 0, 3, 3) },  // all float, no color
+};
+
+WiiUVtxDecFunc WiiUSkinDecoderFor(int wt, int nw, int col, int nrm, int pos, bool prescale) {
+	if (nw < 1 || nw > 8)
+		return nullptr;
+	for (const auto &f : g_wiiuSkinFamilies) {
+		if (f.wt == wt && f.col == col && f.nrm == nrm && f.pos == pos)
+			return f.funcs[prescale ? 0 : 1][nw - 1];
+	}
+	return nullptr;
 }
 
 #endif
