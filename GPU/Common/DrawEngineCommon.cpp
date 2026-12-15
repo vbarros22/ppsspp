@@ -523,22 +523,44 @@ static void TestBoundingBoxScalar(const float *m, const void *vdata, const void 
 			inR |= w - x >= 0.0f;
 			inT |= y + w >= 0.0f;
 			inB |= w - y >= 0.0f;
-			const float deltaZ = (1.0f / w) * 0.0000304f;
-			const float nearDist = (z + w) + deltaZ;
-			const float farDist = (w - z) + deltaZ;
-			inN |= nearDist >= 0.0f;
-			inF |= farDist >= 0.0f;
-			outZ |= nearDist < 0.0f || farDist < 0.0f;
-			const bool behindNear = z + w < 0.0f;
+			// Divisions are slow here (fdivs, ~18 cycles), so they're skipped where they can't change anything.
+			const float zw = z + w, wz = w - z;
+			const bool behindNear = zw < 0.0f;
+			if (w > 0.0f && zw >= 0.0f && wz >= 0.0f) {
+				// deltaZ is positive then: both distances are too.
+				inN = true;
+				inF = true;
+			} else {
+				const float deltaZ = (1.0f / w) * 0.0000304f;
+				const float nearDist = zw + deltaZ;
+				const float farDist = wz + deltaZ;
+				inN |= nearDist >= 0.0f;
+				inF |= farDist >= 0.0f;
+				outZ |= nearDist < 0.0f || farDist < 0.0f;
+			}
 			behind |= behindNear;
 
 			if (!(depthClip && behindNear)) {
-				// NaN compares false, so it's never picked.
-				const float projZ = (vpZScale * z) / w;
-				if (projZ < minZ)
-					minZ = projZ;
-				if (projZ > maxZ)
-					maxZ = projZ;
+				const float num = vpZScale * z;
+				if (w > 0.0f) {
+					// round(num / w) can only pass minZ (a float) if num / w does, which the exact products of
+					// floats in doubles tell without dividing.
+					const double dn = num, dw = w;
+					if (dn < (double)minZ * dw || dn > (double)maxZ * dw) {
+						const float projZ = num / w;
+						if (projZ < minZ)
+							minZ = projZ;
+						if (projZ > maxZ)
+							maxZ = projZ;
+					}
+				} else {
+					// NaN compares false, so it's never picked.
+					const float projZ = num / w;
+					if (projZ < minZ)
+						minZ = projZ;
+					if (projZ > maxZ)
+						maxZ = projZ;
+				}
 			}
 		}
 	}
