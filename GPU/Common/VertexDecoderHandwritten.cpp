@@ -1,4 +1,5 @@
 #include "Common/CommonTypes.h"
+#include "Common/Log.h"
 #include "Common/Data/Convert/ColorConv.h"
 #include "Core/HDRemaster.h"
 #include "GPU/Common/VertexDecoderCommon.h"
@@ -10,6 +11,7 @@
 #include "GPU/Math3D.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 // Candidates for hand-writing
@@ -694,6 +696,140 @@ WiiUSkinLayout WiiUSkinLayoutFor(int wt, int nw, int col, int nrm, int pos) {
 	return l;
 }
 
+
+#if PPSSPP_PLATFORM(WIIU)
+// Paired singles (Espresso): two floats per FPR. The skin matrix, as 8 pairs of a 4x4 with padded rows, sums the
+// nonzero weights' bones, then transforms the position and the normal. All in one asm block, so the compiler never
+// moves or spills a pair (fmr and stfd keep only the first half). psq_l/psq_st use GQR0, which Cafe OS leaves as
+// plain floats; WiiUSkinPSWorks() checks that against the scalar code before it's used.
+// bones: per nonzero weight, its bone padded to 16 floats (8-byte aligned). pos4/nrm4: x, y, z, (any), 8-aligned.
+static inline void WiiUSkinPS(const float *weights, const float *const *bones, int m, const float *pos4, const float *nrm4, float *outPos, float *outNrm) {
+	const float *w = weights;
+	const float *const *b = bones;
+	const float *bone;
+	int rest = m - 1;
+	__asm__ volatile(
+		"lwz %[bone], 0(%[b])\n\t"
+		"lfs 8, 0(%[w])\n\t"
+		"psq_l 9, 0(%[bone]), 0, 0\n\t"
+		"psq_l 10, 8(%[bone]), 0, 0\n\t"
+		"psq_l 11, 16(%[bone]), 0, 0\n\t"
+		"psq_l 12, 24(%[bone]), 0, 0\n\t"
+		"ps_muls0 0, 9, 8\n\t"
+		"ps_muls0 1, 10, 8\n\t"
+		"psq_l 9, 32(%[bone]), 0, 0\n\t"
+		"psq_l 10, 40(%[bone]), 0, 0\n\t"
+		"ps_muls0 2, 11, 8\n\t"
+		"ps_muls0 3, 12, 8\n\t"
+		"psq_l 11, 48(%[bone]), 0, 0\n\t"
+		"psq_l 12, 56(%[bone]), 0, 0\n\t"
+		"ps_muls0 4, 9, 8\n\t"
+		"ps_muls0 5, 10, 8\n\t"
+		"ps_muls0 6, 11, 8\n\t"
+		"ps_muls0 7, 12, 8\n\t"
+		"cmpwi %[rest], 0\n\t"
+		"beq 2f\n\t"
+		"mtctr %[rest]\n"
+		"1:\n\t"
+		"lwzu %[bone], 4(%[b])\n\t"
+		"lfsu 8, 4(%[w])\n\t"
+		"psq_l 9, 0(%[bone]), 0, 0\n\t"
+		"psq_l 10, 8(%[bone]), 0, 0\n\t"
+		"psq_l 11, 16(%[bone]), 0, 0\n\t"
+		"psq_l 12, 24(%[bone]), 0, 0\n\t"
+		"ps_madds0 0, 9, 8, 0\n\t"
+		"ps_madds0 1, 10, 8, 1\n\t"
+		"psq_l 9, 32(%[bone]), 0, 0\n\t"
+		"psq_l 10, 40(%[bone]), 0, 0\n\t"
+		"ps_madds0 2, 11, 8, 2\n\t"
+		"ps_madds0 3, 12, 8, 3\n\t"
+		"psq_l 11, 48(%[bone]), 0, 0\n\t"
+		"psq_l 12, 56(%[bone]), 0, 0\n\t"
+		"ps_madds0 4, 9, 8, 4\n\t"
+		"ps_madds0 5, 10, 8, 5\n\t"
+		"ps_madds0 6, 11, 8, 6\n\t"
+		"ps_madds0 7, 12, 8, 7\n\t"
+		"bdnz 1b\n"
+		"2:\n\t"
+		// Position: xy = r0.xy*x + r1.xy*y + r2.xy*z + r3.xy, z likewise from the zw pairs.
+		"psq_l 9, 0(%[pos]), 0, 0\n\t"    // x, y
+		"psq_l 10, 8(%[pos]), 0, 0\n\t"   // z, -
+		"ps_madds0 11, 0, 9, 6\n\t"
+		"ps_madds0 12, 1, 9, 7\n\t"
+		"ps_madds1 11, 2, 9, 11\n\t"
+		"ps_madds1 12, 3, 9, 12\n\t"
+		"ps_madds0 11, 4, 10, 11\n\t"
+		"ps_madds0 12, 5, 10, 12\n\t"
+		"stfs 11, 0(%[op])\n\t"
+		"ps_merge11 13, 11, 11\n\t"
+		"stfs 12, 8(%[op])\n\t"
+		"stfs 13, 4(%[op])\n\t"
+		// Normal: the same without r3.
+		"psq_l 9, 0(%[nrm]), 0, 0\n\t"
+		"psq_l 10, 8(%[nrm]), 0, 0\n\t"
+		"ps_muls0 11, 0, 9\n\t"
+		"ps_muls0 12, 1, 9\n\t"
+		"ps_madds1 11, 2, 9, 11\n\t"
+		"ps_madds1 12, 3, 9, 12\n\t"
+		"ps_madds0 11, 4, 10, 11\n\t"
+		"ps_madds0 12, 5, 10, 12\n\t"
+		"stfs 11, 0(%[on])\n\t"
+		"ps_merge11 13, 11, 11\n\t"
+		"stfs 12, 8(%[on])\n\t"
+		"stfs 13, 4(%[on])\n\t"
+		: [w] "+b"(w), [b] "+b"(b), [bone] "=&b"(bone)
+		: [rest] "r"(rest), [pos] "b"(pos4), [nrm] "b"(nrm4), [op] "b"(outPos), [on] "b"(outNrm)
+		: "fr0", "fr1", "fr2", "fr3", "fr4", "fr5", "fr6", "fr7", "fr8", "fr9", "fr10", "fr11", "fr12", "fr13", "ctr", "cr0", "memory");
+}
+
+// The scalar sum and transforms, as DecodeWiiU_Skin did before (the reference for the check below).
+static inline void WiiUSkinScalar(const float *weights, const float *const *bones, int m, const float *pos4, const float *nrm4, float *outPos, float *outNrm) {
+	float skin[12] = {};
+	for (int j = 0; j < m; j++) {
+		for (int r = 0; r < 4; r++)
+			for (int c = 0; c < 3; c++)
+				skin[r * 3 + c] += weights[j] * bones[j][r * 4 + c];
+	}
+	Norm3ByMatrix43(outNrm, nrm4, skin);
+	Vec3ByMatrix43(outPos, pos4, skin);
+}
+
+// Whether the paired singles kernel matches the scalar code here (GQR0 being plain floats, mainly).
+static bool WiiUSkinPSCheck() {
+	alignas(8) float boneData[8][16];
+	alignas(8) float pos4[4] = { 0.25f, -0.5f, 0.75f, 0.0f };
+	alignas(8) float nrm4[4] = { 0.6f, 0.0f, -0.8f, 0.0f };
+	float weights[8];
+	const float *bones[8];
+	u32 seed = 12345;
+	auto rnd = [&]() { seed = seed * 1664525 + 1013904223; return (float)(seed >> 8) / 16777216.0f * 2.0f - 1.0f; };
+	for (int j = 0; j < 8; j++) {
+		for (int i = 0; i < 16; i++)
+			boneData[j][i] = (i & 3) == 3 ? 0.0f : rnd();
+		weights[j] = rnd() * 0.5f + 0.5f;
+		bones[j] = boneData[j];
+	}
+	for (int m = 1; m <= 8; m++) {
+		float p1[3], n1[3], p2[3], n2[3];
+		WiiUSkinPS(weights, bones, m, pos4, nrm4, p1, n1);
+		WiiUSkinScalar(weights, bones, m, pos4, nrm4, p2, n2);
+		for (int c = 0; c < 3; c++) {
+			if (!(fabsf(p1[c] - p2[c]) <= 1e-4f) || !(fabsf(n1[c] - n2[c]) <= 1e-4f)) {
+				ERROR_LOG(Log::G3D, "Wii U paired singles skinning doesn't match (m=%d c=%d: %f,%f vs %f,%f), not used", m, c, p1[c], n1[c], p2[c], n2[c]);
+				return false;
+			}
+		}
+	}
+	NOTICE_LOG(Log::G3D, "Wii U paired singles skinning checked, in use");
+	return true;
+}
+
+static bool WiiUSkinPSWorks() {
+	static const bool works = WiiUSkinPSCheck();
+	return works;
+}
+#endif
+
 template <int WT, int NW, int COL, int NRM, int POS, bool prescale>
 static void DecodeWiiU_Skin(const u8 *srcp, u8 *dstp, int count, const UVScale *uvScaleOffset) {
 	static const WiiUSkinLayout L = WiiUSkinLayoutFor(WT, NW, COL, NRM, POS);
@@ -704,6 +840,20 @@ static void DecodeWiiU_Skin(const u8 *srcp, u8 *dstp, int count, const UVScale *
 	u32 fbits[CHUNK * FIELDS];
 	u64 dbits[CHUNK * FIELDS];
 	bool fullAlpha = true;
+	// The bones padded to 4x4 rows (r3 being the translation), for paired loads.
+	alignas(8) float padded[NW][16];
+	for (int j = 0; j < NW; j++) {
+		const float *bone = &gstate.boneMatrix[j * 12];
+		for (int r = 0; r < 4; r++) {
+			padded[j][r * 4 + 0] = bone[r * 3 + 0];
+			padded[j][r * 4 + 1] = bone[r * 3 + 1];
+			padded[j][r * 4 + 2] = bone[r * 3 + 2];
+			padded[j][r * 4 + 3] = 0.0f;
+		}
+	}
+#if PPSSPP_PLATFORM(WIIU)
+	const bool usePS = WiiUSkinPSWorks();
+#endif
 
 	for (int base = 0; base < count; base += CHUNK) {
 		const int n = std::min((int)CHUNK, count - base);
@@ -746,14 +896,16 @@ static void DecodeWiiU_Skin(const u8 *srcp, u8 *dstp, int count, const UVScale *
 			auto asFloat = [](u32 bits) { float f; memcpy(&f, &bits, 4); return f; };
 			auto fromInt = [&](u64 bits) { double d; memcpy(&d, &bits, 8); return (float)(d - magic); };
 
-			// ComputeSkinMatrix(), the scalar version.
-			float skin[12] = {};
+			// The nonzero weights and their bones, in order (ComputeSkinMatrix skips the zero ones too).
+			float wl[NW];
+			const float *bl[NW];
+			int m = 0;
 			for (int j = 0; j < NW; j++) {
 				const float w = WT == 2 ? fromInt(db[j]) * (1.0f / 32768.0f) : asFloat(fb[j]);
-				const float *bone = &gstate.boneMatrix[j * 12];
 				if (w != 0.0f) {
-					for (int i = 0; i < 12; i++)
-						skin[i] += w * bone[i];
+					wl[m] = w;
+					bl[m] = padded[j];
+					m++;
 				}
 			}
 
@@ -762,13 +914,34 @@ static void DecodeWiiU_Skin(const u8 *srcp, u8 *dstp, int count, const UVScale *
 			uvOut[0] = prescale ? PrescaleUV(u, uv.uScale, uv.uOff) : u;
 			uvOut[1] = prescale ? PrescaleUV(v, uv.vScale, uv.vOff) : v;
 
-			float fn[3], fp[3];
+			alignas(8) float fn[4], fp[4];
 			for (int c = 0; c < 3; c++) {
 				fn[c] = NRM == 3 ? asFloat(fb[NW + 2 + c]) : fromInt(db[NW + 2 + c]) * (1.0f / 32768.0f);
 				fp[c] = POS == 3 ? asFloat(fb[NW + 5 + c]) : fromInt(db[NW + 5 + c]) * (1.0f / 32768.0f);
 			}
-			Norm3ByMatrix43((float *)(dst + L.decNrmoff), fn, skin);
-			Vec3ByMatrix43((float *)(dst + L.decPosoff), fp, skin);
+			fn[3] = 0.0f;
+			fp[3] = 0.0f;
+			float *outNrm = (float *)(dst + L.decNrmoff);
+			float *outPos = (float *)(dst + L.decPosoff);
+			if (m == 0) {
+				memset(outNrm, 0, 12);
+				memset(outPos, 0, 12);
+			}
+#if PPSSPP_PLATFORM(WIIU)
+			else if (usePS) {
+				WiiUSkinPS(wl, bl, m, fp, fn, outPos, outNrm);
+			}
+#endif
+			else {
+				float skin[12] = {};
+				for (int j = 0; j < m; j++) {
+					for (int r = 0; r < 4; r++)
+						for (int c = 0; c < 3; c++)
+							skin[r * 3 + c] += wl[j] * bl[j][r * 4 + c];
+				}
+				Norm3ByMatrix43(outNrm, fn, skin);
+				Vec3ByMatrix43(outPos, fp, skin);
+			}
 		}
 	}
 	if (!fullAlpha)
