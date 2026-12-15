@@ -34,6 +34,6 @@ struct WiiUSkinLayout {
 	int decC0off, decNrmoff, decPosoff, decStride;
 };
 typedef void (*WiiUVtxDecFunc)(const u8 *srcp, u8 *dstp, int count, const UVScale *uvScaleOffset);
-WiiUSkinLayout WiiUSkinLayoutFor(int wt, int nw, int col, int nrm, int pos);
-WiiUVtxDecFunc WiiUSkinDecoderFor(int wt, int nw, int col, int nrm, int pos, bool prescale);
+WiiUSkinLayout WiiUSkinLayoutFor(int wt, int nw, int tc, int col, int nrm, int pos);
+WiiUVtxDecFunc WiiUSkinDecoderFor(int wt, int nw, int tc, int col, int nrm, int pos, bool prescale);
 #endif
