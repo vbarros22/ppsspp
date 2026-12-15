@@ -700,7 +700,9 @@ static bool TestBoundingBoxFast(const float *cullMatrix, const void *vdata, cons
 	// Otherwise the CPU clips at the near plane and culls like the GE, including the range culling after clipping, and
 	// the vertices stay on hardware transform, the same math as the other passes over the surface: mixing in software
 	// transform made those depth tests fail on PowerVR. What it can't clip is left to the clip distance.
-	const bool cpuCulls = cpuCullSupported && !gpuDoesZ && (!clipPlanesDoIt || correctCullAfterClip) && gstate.isDepthClipEnabled() && (gstate_c.Use(GPU_USE_CLIP_DISTANCE) || CpuCanClipAll());
+	// Without clip distances, the clip planes can't do it either: the CPU clips at the near plane then too, and the
+	// GPU's Z clip takes the far one (Dissidia's stages, which went through software transform).
+	const bool cpuCulls = cpuCullSupported && !gpuDoesZ && (!clipPlanesDoIt || correctCullAfterClip || !gstate_c.Use(GPU_USE_CLIP_DISTANCE)) && gstate.isDepthClipEnabled() && (gstate_c.Use(GPU_USE_CLIP_DISTANCE) || CpuCanClipAll());
 	if (cpuCulls) {
 		if (anyOutsideZBits) {
 			flags |= ClipInfoFlags::CpuCull;

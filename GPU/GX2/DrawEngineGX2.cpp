@@ -105,6 +105,10 @@ static const uint8_t gx2StencilOp[8] = {
 DrawEngineGX2::DrawEngineGX2(Draw::DrawContext *draw) : draw_(draw) {
 	native_ = (GX2NativeContext *)draw->GetNativeObject(Draw::NativeObject::CONTEXT);
 	decOptions_.expand8BitNormalsToFloat = true;
+	// Draws crossing the near plane are clipped on the CPU and stay on hardware transform (CpuCull), rather than
+	// going through software transform: Dissidia's stages. Lit triangles the CPU can't clip (no lit color stream
+	// here) are left to the GPU's Z clip, kept on for them (gpuNearClipNeeded_).
+	cpuCullSupported_ = true;
 }
 
 DrawEngineGX2::~DrawEngineGX2() {
