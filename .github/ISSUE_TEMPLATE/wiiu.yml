@@ -1,0 +1,55 @@
+name: Wii U report
+description: A game that doesn't work, looks wrong or runs slowly on the Wii U port.
+body:
+  - type: input
+    id: build
+    attributes:
+      label: Build
+      description: Which WIP release, or the commit if you built it yourself.
+      placeholder: WIP 4
+    validations:
+      required: true
+  - type: input
+    id: game
+    attributes:
+      label: Game and ID
+      description: The ID shows in the game's info in PPSSPP, like ULUS10437.
+      placeholder: Dissidia Final Fantasy (ULUS10437)
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What's wrong
+      options:
+        - Doesn't boot or crashes
+        - Visual bug
+        - Slow
+        - Sound
+        - Controls
+        - Something else
+    validations:
+      required: true
+  - type: dropdown
+    id: core
+    attributes:
+      label: CPU core
+      description: In Settings, System.
+      options:
+        - JIT
+        - IR interpreter
+        - I don't know
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens
+      description: Where in the game, and what you see. A photo of the screen helps.
+    validations:
+      required: true
+  - type: textarea
+    id: files
+    attributes:
+      label: Frame dump and log
+      description: For visual bugs, press L3+R3 while the bug is on screen and attach the newest file in sd:/ppsspp/PSP/SYSTEM/DUMP/ (zip it first). Also attach sd:/ppsspp/ppsspp_log.txt.
