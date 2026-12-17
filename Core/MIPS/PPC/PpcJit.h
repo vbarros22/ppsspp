@@ -64,12 +64,12 @@ private:
 	void CompIR_FArith(IRInst inst) override;
 	void CompIR_FAssign(IRInst inst) override;
 	void CompIR_FCompare(IRInst inst) override;
-	void CompIR_FCondAssign(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_FCondAssign(IRInst inst) override;
 	void CompIR_FCvt(IRInst inst) override;
 	void CompIR_FLoad(IRInst inst) override;
 	void CompIR_FRound(IRInst inst) override;
-	void CompIR_FSat(IRInst inst) override { CompIR_Generic(inst); }
-	void CompIR_FSpecial(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_FSat(IRInst inst) override;
+	void CompIR_FSpecial(IRInst inst) override;
 	void CompIR_FStore(IRInst inst) override;
 	void CompIR_Generic(IRInst inst) override;
 	void CompIR_HiLo(IRInst inst) override;
@@ -105,6 +105,8 @@ private:
 	void WriteConstExit(uint32_t pc);
 	// One IR instruction, checked against the interpreter in diagnostic builds (PPC_JIT_VERIFY).
 	void CompileInst(const IRInst &inst);
+	// f[dest] = func(f[src]), a float(float) C function.
+	void CallFloatFunc(const void *func, IRReg dest, IRReg src);
 	void SaveDowncount();
 	void LoadDowncount();
 

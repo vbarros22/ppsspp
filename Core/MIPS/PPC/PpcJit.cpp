@@ -13,7 +13,8 @@
 // If not, see http://www.gnu.org/licenses/
 
 #include "ppsspp_config.h"
-// #define PPC_JIT_VERIFY 1  // Diagnostic: check each native IR instruction against the interpreter.
+// #define PPC_JIT_VERIFY 1
+// #define PPC_JIT_VERIFY_ONLY_NEW 1  // Diagnostic: check each native IR instruction against the interpreter.
 
 #if PPSSPP_ARCH(POWERPC)
 
@@ -289,6 +290,17 @@ static bool VerifyWanted(const IRInst &inst) {
 	const IRMeta *meta = GetIRMeta(inst.op);
 	if (!meta || (meta->flags & (IRFLAG_EXIT | IRFLAG_BARRIER)) != 0)
 		return false;
+#ifdef PPC_JIT_VERIFY_ONLY_NEW
+	// Only the ops being checked, so the game stays playable.
+	switch (inst.op) {
+	case IROp::FSign: case IROp::FCmpVfpuBit: case IROp::FCmovVfpuCC: case IROp::FSin: case IROp::FCos:
+	case IROp::FRSqrt: case IROp::FRecip: case IROp::FAsin: case IROp::FVSqrt: case IROp::FExp2: case IROp::FLog2:
+	case IROp::FSat0_1: case IROp::FSatMinus1_1: case IROp::FMin: case IROp::FMax:
+		return true;
+	default:
+		return false;
+	}
+#endif
 	switch (inst.op) {
 	case IROp::Downcount: case IROp::SetPC: case IROp::SetPCConst: case IROp::Interpret:
 	case IROp::Store8: case IROp::Store16: case IROp::Store32: case IROp::StoreFloat: case IROp::StoreVec4:

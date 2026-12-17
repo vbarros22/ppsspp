@@ -160,6 +160,21 @@ void PpcJitBackend::CompIR_FAssign(IRInst inst) {
 		StoreFPRBits(SCRATCH1, inst.dest);
 		break;
 
+	case IROp::FSign:
+	{
+		// 0 for zeros and denormals, else 1.0 or -1.0 by the sign.
+		LoadFPRBits(SCRATCH1, inst.src1);
+		ANDIS_(SCRATCH2, SCRATCH1, 0x7F80);
+		LI(SCRATCH3, 0);
+		FixupBranch zero = BC(CondEQ());
+		// 0x3F800000, with the sign bit of the input.
+		RLWINM(SCRATCH3, SCRATCH1, 0, 0, 0);
+		ORIS(SCRATCH3, SCRATCH3, 0x3F80);
+		SetJumpTarget(zero);
+		StoreFPRBits(SCRATCH3, inst.dest);
+		break;
+	}
+
 	default:
 		CompIR_Generic(inst);
 		break;
@@ -184,6 +199,8 @@ void PpcJitBackend::CompIR_FCompare(IRInst inst) {
 		case VC_LE: crA = 0; crB = 2; break;
 		case VC_GT: crA = 1; break;
 		case VC_GE: crA = 1; crB = 2; break;
+		case VC_EZ: crA = 2; break;
+		case VC_NZ: crA = 2; invert = true; break;
 		case VC_TR: case VC_FL: break;
 		default:
 			CompIR_Generic(inst);
@@ -195,7 +212,13 @@ void PpcJitBackend::CompIR_FCompare(IRInst inst) {
 			LI(SCRATCH2, 0);
 		} else {
 			LoadFPR(F0, inst.src1);
-			LoadFPR(F1, inst.src2);
+			if (op == VC_EZ || op == VC_NZ) {
+				static const float zero = 0.0f;
+				MOVI2R(SCRATCH4, (u32)(uintptr_t)&zero);
+				LFS(F1, SCRATCH4, 0);
+			} else {
+				LoadFPR(F1, inst.src2);
+			}
 			FCMPU(F0, F1);
 			MFCR(SCRATCH1);
 			RLWINM(SCRATCH2, SCRATCH1, crA + 1, 31, 31);
@@ -214,6 +237,19 @@ void PpcJitBackend::CompIR_FCompare(IRInst inst) {
 			SLWI(SCRATCH2, SCRATCH2, bit);
 		OR(SCRATCH1, SCRATCH1, SCRATCH2);
 		STW(SCRATCH1, CTXREG, VfpuCtrlOffset(VFPU_CTRL_CC));
+		return;
+	}
+	if (inst.op == IROp::FCmovVfpuCC) {
+		// if (((cc >> (src2 & 0xF)) & 1) == (src2 >> 7)) f[dest] = f[src1]
+		const int bit = inst.src2 & 0xF;
+		const int want = (u32)inst.src2 >> 7;
+		LWZ(SCRATCH1, CTXREG, VfpuCtrlOffset(VFPU_CTRL_CC));
+		RLWINM(SCRATCH1, SCRATCH1, (32 - bit) & 31, 31, 31);
+		CMPWI(SCRATCH1, want);
+		FixupBranch skip = BC(CondNE());
+		LoadFPRBits(SCRATCH2, inst.src1);
+		StoreFPRBits(SCRATCH2, inst.dest);
+		SetJumpTarget(skip);
 		return;
 	}
 	if (inst.op == IROp::FCmpVfpuAggregate) {
@@ -551,6 +587,107 @@ void PpcJitBackend::CompIR_VecHoriz(IRInst inst) {
 		LoadDowncount();
 		StoreFPR(F1, inst.dest);
 		break;
+
+	default:
+		CompIR_Generic(inst);
+		break;
+	}
+}
+
+void PpcJitBackend::CallFloatFunc(const void *func, IRReg dest, IRReg src) {
+	SaveDowncount();
+	LoadFPR(F1, src);
+	QuickCallFunction(func);
+	LoadDowncount();
+	StoreFPR(F1, dest);
+}
+
+void PpcJitBackend::CompIR_FSpecial(IRInst inst) {
+	// The VFPU's own functions, called directly rather than through the interpreter.
+	const void *func = nullptr;
+	switch (inst.op) {
+	case IROp::FSin: func = (const void *)(float (*)(float))&vfpu_sin; break;
+	case IROp::FCos: func = (const void *)(float (*)(float))&vfpu_cos; break;
+	case IROp::FRSqrt: func = (const void *)&vfpu_rsqrt; break;
+	case IROp::FRecip: func = (const void *)&vfpu_rcp; break;
+	case IROp::FAsin: func = (const void *)&vfpu_asin; break;
+	case IROp::FVSqrt: func = (const void *)&vfpu_sqrt; break;
+	case IROp::FExp2: func = (const void *)&vfpu_exp2; break;
+	case IROp::FLog2: func = (const void *)&vfpu_log2; break;
+	default:
+		CompIR_Generic(inst);
+		return;
+	}
+	CallFloatFunc(func, inst.dest, inst.src1);
+}
+
+void PpcJitBackend::CompIR_FSat(IRInst inst) {
+	// vfpu_clamp: v >= max ? max : (v <= min ? min : v). NaN stays, -0.0 becomes +0.0 when min is +0.0.
+	u32 minBits, maxBits;
+	static const float lowLimits[2] = { 0.0f, -1.0f };
+	static const float one = 1.0f;
+	int which;
+	switch (inst.op) {
+	case IROp::FSat0_1: which = 0; minBits = 0x00000000; maxBits = 0x3F800000; break;
+	case IROp::FSatMinus1_1: which = 1; minBits = 0xBF800000; maxBits = 0x3F800000; break;
+	default:
+		CompIR_Generic(inst);
+		return;
+	}
+	LoadFPR(F0, inst.src1);
+	MOVI2R(SCRATCH4, (u32)(uintptr_t)&one);
+	LFS(F1, SCRATCH4, 0);
+	MOVI2R(SCRATCH4, (u32)(uintptr_t)&lowLimits[which]);
+	LFS(F2, SCRATCH4, 0);
+	LoadFPRBits(SCRATCH1, inst.src1);
+	// v >= max: neither less nor unordered.
+	FCMPU(F0, F1);
+	FixupBranch belowMax1 = BC(CondLT());
+	FixupBranch belowMax2 = BC(Cond{ CrBit::SO, true, 0 });
+	MOVI2R(SCRATCH1, maxBits);
+	FixupBranch done1 = B();
+	SetJumpTarget(belowMax1);
+	SetJumpTarget(belowMax2);
+	// v <= min: neither greater nor unordered.
+	FCMPU(F0, F2);
+	FixupBranch keep1 = BC(CondGT());
+	FixupBranch keep2 = BC(Cond{ CrBit::SO, true, 0 });
+	MOVI2R(SCRATCH1, minBits);
+	SetJumpTarget(keep1);
+	SetJumpTarget(keep2);
+	SetJumpTarget(done1);
+	StoreFPRBits(SCRATCH1, inst.dest);
+}
+
+void PpcJitBackend::CompIR_FCondAssign(IRInst inst) {
+	switch (inst.op) {
+	case IROp::FMin:
+	case IROp::FMax:
+	{
+		// By vfpu_minmax_key: 0 for zeros and denormals, else the bits made to order as signed ints.
+		auto key = [&](PpcReg k, PpcReg x) {
+			SRAWI(k, x, 31);
+			SRWI(k, k, 1);
+			XOR(k, x, k);
+			ANDIS_(SCRATCH4, x, 0x7F80);
+			FixupBranch nonzero = BC(CondNE());
+			LI(k, 0);
+			SetJumpTarget(nonzero);
+		};
+		LoadFPRBits(SCRATCH1, inst.src1);
+		LoadFPRBits(SCRATCH2, inst.src2);
+		key(R7, SCRATCH1);
+		key(R8, SCRATCH2);
+		CMPW(R7, R8);
+		// FMin: a if ka < kb, else b. FMax: a if ka > kb, else b.
+		FixupBranch takeB = BC(inst.op == IROp::FMin ? CondGE() : CondLE());
+		StoreFPRBits(SCRATCH1, inst.dest);
+		FixupBranch done = B();
+		SetJumpTarget(takeB);
+		StoreFPRBits(SCRATCH2, inst.dest);
+		SetJumpTarget(done);
+		break;
+	}
 
 	default:
 		CompIR_Generic(inst);
