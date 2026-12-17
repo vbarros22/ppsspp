@@ -187,6 +187,12 @@ public:
 	void FSUBS(PpcFReg fd, PpcFReg fa, PpcFReg fb) { Write32((59u << 26) | ((u32)fd << 21) | ((u32)fa << 16) | ((u32)fb << 11) | (20 << 1)); }
 	void FDIVS(PpcFReg fd, PpcFReg fa, PpcFReg fb) { Write32((59u << 26) | ((u32)fd << 21) | ((u32)fa << 16) | ((u32)fb << 11) | (18 << 1)); }
 	void FMULS(PpcFReg fd, PpcFReg fa, PpcFReg fc) { Write32((59u << 26) | ((u32)fd << 21) | ((u32)fa << 16) | ((u32)fc << 6) | (25 << 1)); }
+	// Double precision subtract, round to single, and convert to int with truncation (saturating; NaN gives 0x80000000).
+	void FSUB(PpcFReg fd, PpcFReg fa, PpcFReg fb) { Write32((63u << 26) | ((u32)fd << 21) | ((u32)fa << 16) | ((u32)fb << 11) | (20 << 1)); }
+	void FRSP(PpcFReg fd, PpcFReg fb) { Write32((63u << 26) | ((u32)fd << 21) | ((u32)fb << 11) | (12 << 1)); }
+	void FCTIWZ(PpcFReg fd, PpcFReg fb) { Write32((63u << 26) | ((u32)fd << 21) | ((u32)fb << 11) | (15 << 1)); }
+	// Stores the low word of an FPR (fctiwz's result) at (ra|0) + rb.
+	void STFIWX(PpcFReg fs, PpcReg ra, PpcReg rb) { XLoad((PpcReg)fs, ra, rb, 983); }
 	// Unordered compare into a CR field: LT, GT, EQ, UN.
 	void FCMPU(PpcFReg fa, PpcFReg fb, int cr = 0) { Write32((63u << 26) | ((u32)cr << 23) | ((u32)fa << 16) | ((u32)fb << 11)); }
 

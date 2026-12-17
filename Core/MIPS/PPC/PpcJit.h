@@ -65,9 +65,9 @@ private:
 	void CompIR_FAssign(IRInst inst) override;
 	void CompIR_FCompare(IRInst inst) override;
 	void CompIR_FCondAssign(IRInst inst) override { CompIR_Generic(inst); }
-	void CompIR_FCvt(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_FCvt(IRInst inst) override;
 	void CompIR_FLoad(IRInst inst) override;
-	void CompIR_FRound(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_FRound(IRInst inst) override;
 	void CompIR_FSat(IRInst inst) override { CompIR_Generic(inst); }
 	void CompIR_FSpecial(IRInst inst) override { CompIR_Generic(inst); }
 	void CompIR_FStore(IRInst inst) override;
@@ -86,7 +86,7 @@ private:
 	void CompIR_Transfer(IRInst inst) override;
 	void CompIR_VecArith(IRInst inst) override;
 	void CompIR_VecAssign(IRInst inst) override;
-	void CompIR_VecHoriz(IRInst inst) override { CompIR_Generic(inst); }
+	void CompIR_VecHoriz(IRInst inst) override;
 	void CompIR_VecLoad(IRInst inst) override;
 	void CompIR_VecPack(IRInst inst) override { CompIR_Generic(inst); }
 	void CompIR_VecStore(IRInst inst) override;
