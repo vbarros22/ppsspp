@@ -738,7 +738,9 @@ void SoftGPU::CopyToCurrentFboFromDisplayRam(const DisplayLayoutConfig &config, 
 #endif
 	fbTex = draw_->CreateTexture(desc);
 
-	if (GetGPUBackend() == GPUBackend::OPENGL) {
+	// By the draw context's convention rather than the backend: GX2 reports itself as OpenGL in the config
+	// (there's no GX2 value), but has D3D's, and the image came out upside down on the Wii U.
+	if (draw_->GetDeviceCaps().coordConvention == CoordConvention::OpenGL) {
 		outputFlags |= OutputFlags::BACKBUFFER_FLIPPED;
 	}
 
