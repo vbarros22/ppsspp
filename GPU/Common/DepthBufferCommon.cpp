@@ -188,6 +188,10 @@ bool FramebufferManagerCommon::ReadbackDepthbuffer(Draw::Framebuffer *fbo, int x
 	float scaleY = (float)destH / h;
 
 	bool useColorPath = gl_extensions.IsGLES || scaleX != 1.0f || scaleY != 1.0f;
+	if (useColorPath && !draw_->GetDeviceCaps().textureDepthSupported) {
+		// The color path samples the depth buffer as a texture (GX2 can't).
+		return false;
+	}
 	bool format16Bit = false;
 	bool copied = false;
 

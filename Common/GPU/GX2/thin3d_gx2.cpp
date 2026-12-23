@@ -18,7 +18,7 @@
 // Memory: everything here lives in MEM2 (the default heap), which survives trips to the HOME
 // menu. The backbuffer belongs to the frontend (WHBGfx's TV buffers, in MEM1).
 //
-// Simplifications for now: one mip level per texture, no depth textures, no readback, no
+// Simplifications for now: one mip level per texture, no depth textures, color-only readback, no
 // blits (copies only), 8888 and 8-bit textures only.
 
 #include "ppsspp_config.h"
@@ -364,10 +364,24 @@ public:
 
 // --- Textures ---
 
+// The context's bound texture slots, so a texture or framebuffer being destroyed can unbind itself
+// (bindings survive Invalidate, see there).
+static const GX2Texture **g_boundSlots = nullptr;
+
+static void ForgetBoundTexture(const GX2Texture *t) {
+	if (!g_boundSlots)
+		return;
+	for (uint32_t i = 0; i < MAX_TEXTURE_SLOTS; i++) {
+		if (g_boundSlots[i] == t)
+			g_boundSlots[i] = nullptr;
+	}
+}
+
 class GX2TextureObject : public Texture {
 public:
 	GX2TextureObject() {}
 	~GX2TextureObject() {
+		ForgetBoundTexture(&tex);
 		FreeGPU(tex.surface.image);
 	}
 
@@ -457,6 +471,7 @@ class GX2FramebufferObject : public Framebuffer {
 public:
 	GX2FramebufferObject() {}
 	~GX2FramebufferObject() {
+		ForgetBoundTexture(&colorTex);
 		FreeGPU(color.surface.image);
 		FreeGPU(depth.surface.image);
 	}
@@ -691,6 +706,7 @@ public:
 
 	void CopyFramebufferImage(Framebuffer *src, int level, int x, int y, int z, Framebuffer *dst, int dstLevel, int dstX, int dstY, int dstZ, int width, int height, int depth, Aspect aspects, const char *tag) override;
 	bool BlitFramebuffer(Framebuffer *src, int srcX1, int srcY1, int srcX2, int srcY2, Framebuffer *dst, int dstX1, int dstY1, int dstX2, int dstY2, Aspect aspects, FBBlitFilter filter, const char *tag) override { return false; }
+	bool CopyFramebufferToMemory(Framebuffer *src, Aspect aspect, int x, int y, int w, int h, DataFormat format, void *pixels, int pixelStride, ReadbackMode mode, const char *tag) override;
 
 	void BindFramebufferAsRenderTarget(Framebuffer *fbo, const RenderPassInfo &rp, const char *tag) override;
 	void BindFramebufferAsTexture(Framebuffer *fbo, int binding, Aspect aspect, int layer) override;
@@ -834,6 +850,7 @@ GX2DrawContext::GX2DrawContext(GX2ColorBuffer *backColor, GX2DepthBuffer *backDe
 		boundTextures_[i] = nullptr;
 		boundSamplers_[i] = nullptr;
 	}
+	g_boundSlots = boundTextures_;
 	INFO_LOG(Log::G3D, "GX2 thin3d context created, backbuffer %dx%d", backColor_->surface.width, backColor_->surface.height);
 }
 
@@ -845,6 +862,7 @@ GX2DrawContext::~GX2DrawContext() {
 	// Objects released after this free at once (the frontend idles the GPU before teardown).
 	FlushDeferredFrees();
 	g_deferFrees = false;
+	g_boundSlots = nullptr;
 }
 
 uint32_t GX2DrawContext::GetDataFormatSupport(DataFormat fmt) const {
@@ -1037,6 +1055,97 @@ void GX2DrawContext::CopyFramebufferImage(Framebuffer *srcfb, int level, int x, 
 	RestoreState();
 }
 
+// Color only. The surface is tiled, so the GPU copies the rectangle to a linear one, then the CPU
+// reads that once the GPU is done (a full stall). Games that render something and then read it
+// from memory (Ridge Racer 2's speedometer) need this; without it they read stale memory.
+// Output is in PSP byte order (little-endian 16-bit values), as the callers write PSP memory.
+bool GX2DrawContext::CopyFramebufferToMemory(Framebuffer *srcfb, Aspect aspect, int x, int y, int w, int h, DataFormat format, void *pixels, int pixelStride, ReadbackMode mode, const char *tag) {
+	if (aspect != Aspect::COLOR_BIT || !pixels)
+		return false;
+	GX2FramebufferObject *fb = (GX2FramebufferObject *)PrimaryToNull(srcfb);
+	const GX2Surface *src = fb ? &fb->color.surface : &backColor_->surface;
+	if (src->format != GX2_SURFACE_FORMAT_UNORM_R8_G8_B8_A8 && src->format != GX2_SURFACE_FORMAT_SRGB_R8_G8_B8_A8)
+		return false;
+	switch (format) {
+	case DataFormat::R8G8B8A8_UNORM:
+	case DataFormat::B8G8R8A8_UNORM:
+	case DataFormat::R5G6B5_UNORM_PACK16:
+	case DataFormat::A1R5G5B5_UNORM_PACK16:
+	case DataFormat::A4R4G4B4_UNORM_PACK16:
+		break;
+	default:
+		WARN_LOG(Log::G3D, "GX2: readback to format %s not supported", DataFormatToString(format));
+		return false;
+	}
+	x = std::clamp(x, 0, (int)src->width);
+	y = std::clamp(y, 0, (int)src->height);
+	w = std::min(w, (int)src->width - x);
+	h = std::min(h, (int)src->height - y);
+	if (w <= 0 || h <= 0)
+		return false;
+
+	GX2Surface tmp{};
+	tmp.dim = GX2_SURFACE_DIM_TEXTURE_2D;
+	tmp.width = w;
+	tmp.height = h;
+	tmp.depth = 1;
+	tmp.mipLevels = 1;
+	tmp.format = src->format;
+	tmp.aa = GX2_AA_MODE1X;
+	tmp.use = GX2_SURFACE_USE_TEXTURE;
+	tmp.tileMode = GX2_TILE_MODE_LINEAR_ALIGNED;
+	GX2CalcSurfaceSizeAndAlignment(&tmp);
+	tmp.image = AllocGPU(tmp.imageSize, tmp.alignment);
+	if (!tmp.image)
+		return false;
+	// No dirty CPU cache lines over memory the GPU is about to write.
+	GX2Invalidate(GX2_INVALIDATE_MODE_CPU, tmp.image, tmp.imageSize);
+
+	if (fb)
+		GX2Invalidate(GX2_INVALIDATE_MODE_COLOR_BUFFER, fb->color.surface.image, fb->color.surface.imageSize);
+	GX2Rect rect{ x, y, x + w, y + h };
+	GX2Point point{ 0, 0 };
+	GX2CopySurfaceEx(src, 0, 0, &tmp, 0, 0, 1, &rect, &point);
+	RestoreState();
+	TimedDrawDone();
+	DCInvalidateRange(tmp.image, tmp.imageSize);
+
+	const uint8_t *srcRow = (const uint8_t *)tmp.image;
+	const uint32_t srcPitch = tmp.pitch * 4;
+	uint8_t *dstRow = (uint8_t *)pixels;
+	const int dstBpp = (int)DataFormatSizeInBytes(format);
+	for (int row = 0; row < h; row++, srcRow += srcPitch, dstRow += pixelStride * dstBpp) {
+		const uint8_t *sp = srcRow;
+		uint8_t *dp = dstRow;
+		switch (format) {
+		case DataFormat::R8G8B8A8_UNORM:
+			memcpy(dp, sp, w * 4);
+			break;
+		case DataFormat::B8G8R8A8_UNORM:
+			for (int i = 0; i < w; i++, sp += 4, dp += 4) {
+				dp[0] = sp[2]; dp[1] = sp[1]; dp[2] = sp[0]; dp[3] = sp[3];
+			}
+			break;
+		default:
+			for (int i = 0; i < w; i++, sp += 4, dp += 2) {
+				uint32_t r = sp[0], g = sp[1], b = sp[2], a = sp[3];
+				uint32_t v;
+				if (format == DataFormat::R5G6B5_UNORM_PACK16)
+					v = (r >> 3) | ((g >> 2) << 5) | ((b >> 3) << 11);
+				else if (format == DataFormat::A1R5G5B5_UNORM_PACK16)
+					v = (r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10) | ((a >> 7) << 15);
+				else
+					v = (r >> 4) | ((g >> 4) << 4) | ((b >> 4) << 8) | ((a >> 4) << 12);
+				dp[0] = (uint8_t)v;
+				dp[1] = (uint8_t)(v >> 8);
+			}
+			break;
+		}
+	}
+	MEMFreeToDefaultHeap(tmp.image);
+	return true;
+}
+
 void GX2DrawContext::SetTarget(GX2FramebufferObject *fb) {
 	curFB_ = fb;
 	GX2SetColorBuffer(CurColor(), GX2_RENDER_TARGET_0);
@@ -1177,10 +1286,11 @@ void GX2DrawContext::Invalidate(InvalidationFlags flags) {
 	if (flags & InvalidationFlags::CACHED_RENDER_STATE) {
 		curPipeline_ = nullptr;
 		pipelineDirty_ = true;
-		for (int i = 0; i < MAX_TEXTURE_SLOTS; i++) {
-			boundTextures_[i] = nullptr;
+		// Texture bindings stay, like on the other backends: the depal and framebuffer-texture paths
+		// bind their result and then invalidate. Clearing it here made the next draw sample whatever
+		// texture the GPU still had set (Ridge Racer 2's speedometer showed another HUD texture).
+		for (int i = 0; i < MAX_TEXTURE_SLOTS; i++)
 			boundSamplers_[i] = nullptr;
-		}
 	}
 }
 
