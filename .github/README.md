@@ -8,6 +8,16 @@ This isn't the old 2020 Wii U port. It's built on current PPSSPP, with a GX2 gra
 
 The port lives in the **`wiiu`** branch. The `master` branch is an untouched copy of upstream PPSSPP.
 
+## Screenshots
+
+Taken on a real Wii U (TV output, 2x PSP resolution), scaled down.
+
+| | |
+|---|---|
+| ![PPSSPP's game list on the Wii U](images/game-list.jpg) | ![Dissidia Final Fantasy](images/dissidia.jpg) |
+| ![GTA: Liberty City Stories](images/gta-lcs.jpg) | ![Ridge Racer 2](images/ridge-racer-2.jpg) |
+| ![Hajime no Ippo Portable: Victorious Spirits](images/hajime-no-ippo.jpg) | |
+
 ## How it's made
 
 Most of the code in this port was written by an AI ([Claude](https://www.anthropic.com/claude), by Anthropic), working with me ([vbarros22](https://github.com/vbarros22)). Commits that came out of that work say so in a `Co-Authored-By` line.
@@ -23,6 +33,8 @@ Every build is **tested on a real Wii U** before it's released, not only in an e
 | Hajime no Ippo Portable: Victorious Spirits (English fan translation) | Practically perfect, about 14-15 fps in fights |
 | GTA: Liberty City Stories (USA) | Renders correctly, about 10 fps in the city |
 | Persona 3 Portable (USA) | Menus and videos perfect, 3D not tested yet |
+| Ridge Racer 2 (Europe) | Renders correctly (the speedometer was fixed in WIP 5) |
+| Darkstalkers Chronicle: The Chaos Tower (USA) | Plays; always uses the software renderer, about 25 fps in fights |
 
 **Working:** PPSSPP's menus and settings (with GamePad touch), sound, ISO/CSO games from the SD card, the GamePad, Pro Controller, Classic Controller and Wii Remote (sideways). Rendering is hardware-accelerated through GX2, at 2x PSP resolution by default, on both the TV and the GamePad. Frame dumps (L3+R3) can be recorded for bug reports.
 
