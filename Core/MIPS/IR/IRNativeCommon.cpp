@@ -184,6 +184,13 @@ void LogGenericIRStats() {
 }
 #endif
 
+// The PowerPC backend checks 16-bit addresses for the depth mirrors itself, keeping the rest inline.
+#if PPSSPP_ARCH(POWERPC)
+static constexpr bool kBackendChecksDepthMirrors = true;
+#else
+static constexpr bool kBackendChecksDepthMirrors = false;
+#endif
+
 uint32_t IRNativeBackend::DoIRInst(uint64_t value, MIPSState *mips) {
 	IRInst inst[2]{};
 	memcpy(&inst[0], &value, sizeof(value));
@@ -315,7 +322,8 @@ void IRNativeBackend::CompileIRInst(IRInst inst) {
 	case IROp::Load16:
 	case IROp::Load16Ext:
 		// 16-bit accesses can go through the depth layout (Memory::DepthMirrored16).
-		if (Memory::DepthMirrorsActive())
+		// The PowerPC backend checks the address itself.
+		if (Memory::DepthMirrorsActive() && !kBackendChecksDepthMirrors)
 			CompIR_Generic(inst);
 		else
 			CompIR_Load(inst);
@@ -342,7 +350,7 @@ void IRNativeBackend::CompileIRInst(IRInst inst) {
 		break;
 
 	case IROp::Store16:
-		if (Memory::DepthMirrorsActive())
+		if (Memory::DepthMirrorsActive() && !kBackendChecksDepthMirrors)
 			CompIR_Generic(inst);
 		else
 			CompIR_Store(inst);

@@ -835,6 +835,27 @@ PpcReg PpcJitBackend::GuestAddress(PpcReg addrReg, s32 offset, PpcReg temp) {
 	return temp;
 }
 
+// 16-bit accesses to the depth mirrors, while they're active (see Memory::DepthMirrored16).
+static u32 JitLoad16Mirrored(u32 addr) {
+	return Memory::ReadUnchecked_U16(addr);
+}
+
+static void JitStore16Mirrored(u32 addr, u32 value) {
+	Memory::WriteUnchecked_U16((u16)value, addr);
+}
+
+// With depth mirrors active, a 16-bit access whose address is in one goes to a helper; others stay
+// inline. Leaves the full guest address in SCRATCH1 and branches to the returned fixup for the helper.
+FixupBranch PpcJitBackend::BranchIfDepthMirror(PpcReg addrReg, s32 offset) {
+	ADDI32(SCRATCH1, addrReg, offset);
+	// (addr & 0xBFA00000) == 0x04200000
+	LIS(R7, (s16)0xBFA0);
+	AND(R7, SCRATCH1, R7);
+	LIS(R8, 0x0420);
+	CMPW(R7, R8);
+	return BC(CondEQ());
+}
+
 void PpcJitBackend::CompIR_Load(IRInst inst) {
 	switch (inst.op) {
 	case IROp::Load8:
@@ -845,6 +866,24 @@ void PpcJitBackend::CompIR_Load(IRInst inst) {
 		break;
 	default:
 		CompIR_Generic(inst);
+		return;
+	}
+
+	if ((inst.op == IROp::Load16 || inst.op == IROp::Load16Ext) && Memory::DepthMirrorsActive()) {
+		LoadGPR(SCRATCH1, inst.src1);
+		FixupBranch slow = BranchIfDepthMirror(SCRATCH1, (s32)inst.constant);
+		CLRLWI(SCRATCH2, SCRATCH1, 4);
+		LHBRX(SCRATCH2, MEMBASEREG, SCRATCH2);
+		FixupBranch done = B();
+		SetJumpTarget(slow);
+		SaveDowncount();
+		QuickCallFunction((const void *)&JitLoad16Mirrored);  // Address already in r3.
+		LoadDowncount();
+		MR(SCRATCH2, R3);
+		SetJumpTarget(done);
+		if (inst.op == IROp::Load16Ext)
+			EXTSH(SCRATCH2, SCRATCH2);
+		StoreGPR(SCRATCH2, inst.dest);
 		return;
 	}
 
@@ -883,6 +922,22 @@ void PpcJitBackend::CompIR_Store(IRInst inst) {
 		break;
 	default:
 		CompIR_Generic(inst);
+		return;
+	}
+
+	if (inst.op == IROp::Store16 && Memory::DepthMirrorsActive()) {
+		LoadGPR(SCRATCH1, inst.src1);
+		FixupBranch slow = BranchIfDepthMirror(SCRATCH1, (s32)inst.constant);
+		LoadGPR(SCRATCH2, inst.src3);
+		CLRLWI(SCRATCH3, SCRATCH1, 4);
+		STHBRX(SCRATCH2, MEMBASEREG, SCRATCH3);
+		FixupBranch done = B();
+		SetJumpTarget(slow);
+		LoadGPR(R4, inst.src3);  // Address already in r3.
+		SaveDowncount();
+		QuickCallFunction((const void *)&JitStore16Mirrored);
+		LoadDowncount();
+		SetJumpTarget(done);
 		return;
 	}
 

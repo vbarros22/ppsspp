@@ -75,6 +75,7 @@ private:
 	void CompIR_HiLo(IRInst inst) override;
 	void CompIR_Interpret(IRInst inst) override { CompIR_Generic(inst); }
 	void CompIR_Load(IRInst inst) override;
+	PpcGen::FixupBranch BranchIfDepthMirror(PpcGen::PpcReg addrReg, s32 offset);
 	void CompIR_LoadShift(IRInst inst) override { CompIR_Generic(inst); }
 	void CompIR_Logic(IRInst inst) override;
 	void CompIR_Mult(IRInst inst) override;
