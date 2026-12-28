@@ -970,7 +970,8 @@ static int ptpQueueSend(int id, AdhocSocket *sock, const char *data, int total, 
 		}
 	}
 	while (*sent < total) {
-		int len = total - *sent;
+		// The transports take the length the way it is in PSP memory (little-endian).
+		s32_le len = total - *sent;
 		int result = Transport().PtpSend(id, data + *sent, &len, 0, 1);
 		if (result != 0) {
 			return result;
