@@ -56,8 +56,9 @@ static char g_codegenReport[512];
 // Returns -1 if the thread isn't on the codegen core (where the switch works: elsewhere it hangs), else
 // whether it worked.
 static int CopyBySwitchingHere(void *dst, const void *src, size_t size) {
-	// With interrupts off, the thread can't move to another core in the middle.
-	int irq = OSDisableInterrupts();
+	// The JIT thread is pinned to the codegen core (WiiUCodegenPinThread), so it can't move in the middle,
+	// and interrupts can stay on.
+	const OSTime start = OSGetSystemTime();
 	int result = -1;
 	if (OSGetCoreId() == OSGetCodegenCore()) {
 		result = 0;
@@ -67,7 +68,10 @@ static int CopyBySwitchingHere(void *dst, const void *src, size_t size) {
 			result = OSSwitchSecCodeGenMode(CODEGEN_R_X) != FALSE ? 1 : 0;
 		}
 	}
-	OSRestoreInterrupts(irq);
+	const OSTime took = OSGetSystemTime() - start;
+	static int slowLogged = 0;
+	if (took > (OSTime)OSMillisecondsToTicks(2) && slowLogged++ < 20)
+		WARN_LOG(Log::JIT, "Codegen copy of %u bytes took %.2f ms", (uint32_t)size, (double)OSTicksToMicroseconds(took) / 1000.0);
 	return result;
 }
 

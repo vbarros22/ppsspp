@@ -62,6 +62,11 @@ void RegisterAttachDetach(AttachDetachFunc attach, AttachDetachFunc detach) {
 #endif // !PPSSPP_PLATFORM(SWITCH)
 #endif
 
+#if PPSSPP_PLATFORM(WIIU)
+#include <coreinit/thread.h>
+#include <cstring>
+#endif
+
 #if defined(__DragonFly__) || defined(__FreeBSD__) || defined(__OpenBSD__)
 #include <pthread_np.h>
 #elif defined(__NetBSD__)
@@ -149,6 +154,9 @@ void SetCurrentThreadName(const char *threadName) {
 	pthread_set_name_np(pthread_self(), threadName);
 #elif defined(__NetBSD__)
 	pthread_setname_np(pthread_self(), "%s", (void*)threadName);
+#elif PPSSPP_PLATFORM(WIIU)
+	// The OS keeps the pointer: names are usually literals, copy anyway (a few bytes per thread, once).
+	OSSetThreadName(OSGetCurrentThread(), strdup(threadName));
 #endif
 
 	// Set the locally known threadname using a thread local variable.

@@ -21,6 +21,11 @@
 #include <sys/stat.h>
 
 #include <coreinit/time.h>
+#include <coreinit/exception.h>
+#include <coreinit/debug.h>
+#include <coreinit/context.h>
+#include <coreinit/thread.h>
+#include <coreinit/memorymap.h>
 #include <gx2/event.h>
 #include <proc_ui/procui.h>
 #include <sysapp/launch.h>
@@ -41,6 +46,8 @@
 #include "Common/Input/KeyCodes.h"
 #include "Common/Log.h"
 #include "Common/Log/LogManager.h"
+#include "Core/MIPS/MIPS.h"
+#include "Core/MemMap.h"
 #include "Common/System/Display.h"
 #include "Common/System/NativeApp.h"
 #include "Common/System/Request.h"
@@ -414,8 +421,37 @@ bool System_MakeRequest(SystemRequestType type, int requestId, const std::string
 
 // --- main ---
 
+// An exception in any thread halts the whole console with nothing on screen: show where instead.
+static char g_crashText[1536];
+static BOOL ShowCrash(OSContext *c, const char *what) {
+	int n = snprintf(g_crashText, sizeof(g_crashText),
+		"PPSSPP crashed: %s\npc %08x lr %08x dar %08x dsisr %08x\nref=%08x psp pc %08x\n",
+		what, c->srr0, c->lr, c->dar, c->dsisr, (uint32_t)(uintptr_t)&ShowCrash,
+		currentMIPS ? currentMIPS->pc : 0);
+	// The stack's back chain: each frame's saved LR is at sp + 4.
+	uint32_t sp = c->gpr[1];
+	n += snprintf(g_crashText + n, sizeof(g_crashText) - n, "stack:");
+	for (int i = 0; i < 10 && (sp & 3) == 0 && OSIsAddressValid(sp) && OSIsAddressValid(sp + 8); i++) {
+		const uint32_t next = *(const uint32_t *)(uintptr_t)sp;
+		if (next <= sp || !OSIsAddressValid(next + 4))
+			break;
+		const uint32_t savedLR = *(const uint32_t *)(uintptr_t)(next + 4);
+		n += snprintf(g_crashText + n, sizeof(g_crashText) - n, " %08x", savedLR);
+		sp = next;
+	}
+	n += snprintf(g_crashText + n, sizeof(g_crashText) - n, "\nr3 %08x r4 %08x r5 %08x r31 %08x\nPlease take a photo of this screen.", c->gpr[3], c->gpr[4], c->gpr[5], c->gpr[31]);
+	OSFatal(g_crashText);
+	return FALSE;
+}
+static BOOL OnDSI(OSContext *c) { return ShowCrash(c, "DSI (bad memory access)"); }
+static BOOL OnISI(OSContext *c) { return ShowCrash(c, "ISI (bad code address)"); }
+static BOOL OnProgram(OSContext *c) { return ShowCrash(c, "Program (illegal instruction/trap)"); }
+
 int main(int argc, char **argv) {
 	WHBProcInit();
+	OSSetExceptionCallbackEx(OS_EXCEPTION_MODE_GLOBAL_ALL_CORES, OS_EXCEPTION_TYPE_DSI, OnDSI);
+	OSSetExceptionCallbackEx(OS_EXCEPTION_MODE_GLOBAL_ALL_CORES, OS_EXCEPTION_TYPE_ISI, OnISI);
+	OSSetExceptionCallbackEx(OS_EXCEPTION_MODE_GLOBAL_ALL_CORES, OS_EXCEPTION_TYPE_PROGRAM, OnProgram);
 	// Pro Controllers, Wii Remotes and their extensions.
 	KPADInit();
 	WPADEnableURCC(TRUE);
