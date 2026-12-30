@@ -370,10 +370,12 @@ void MpegCscRangeScalar(u8 *dest, int destStride, int pixelMode,
 			const int sx = rangeX + x;
 			const int ci = (sy >> 1) * width2 + (sx >> 1);
 			const u32 pixel = YCbCrToPixel(luma[sy * width + sx], cb[ci], cr[ci], pixelMode);
+			// PSP memory is little-endian, whatever the host is.
 			if (bpp == 4) {
-				memcpy(dest + (y * destStride + x) * 4, &pixel, 4);
+				const u32_le p32 = pixel;
+				memcpy(dest + (y * destStride + x) * 4, &p32, 4);
 			} else {
-				const u16 p16 = (u16)pixel;
+				const u16_le p16 = (u16)pixel;
 				memcpy(dest + (y * destStride + x) * 2, &p16, 2);
 			}
 		}
