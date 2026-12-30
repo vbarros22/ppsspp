@@ -33,6 +33,10 @@
 #include "Core/Config.h"
 #include "GPU/GPUCommon.h"
 #include "GPU/Common/DrawEngineCommon.h"
+#if PPSSPP_PLATFORM(WIIU)
+#include <coreinit/time.h>
+void WiiUPerfNoteDecode(u32 key, int count, u64 ticks);
+#endif
 #include "GPU/Common/FramebufferManagerCommon.h"
 #include "GPU/GPUStateSIMDUtil.h"
 #include "GPU/Common/SplineCommon.h"
@@ -940,6 +944,13 @@ bool DrawEngineCommon::TestBoundingBoxFast(const float *cullMatrix, const void *
 		return false;
 	}
 	WIIU_PERF_ADD(g_wiiuPerfBboxVerts, vertexCount);
+#if PPSSPP_PLATFORM(WIIU)
+	const OSTick perfStart = OSGetSystemTick();
+	struct PerfNote {
+		u32 key; int count; OSTick start;
+		~PerfNote() { WiiUPerfNoteDecode(key, count, (u64)(u32)(OSGetSystemTick() - start)); }
+	} perfNote{ 0x80000000u | (vertType & (GE_VTYPE_IDX_MASK | GE_VTYPE_POS_MASK)), vertexCount, perfStart };
+#endif
 
 	// Dispatching like this is a bit ugly, but we want to avoid every possible overhead *inside* TestBoundingBoxFast.
 	// That said, I'm not 100% sure it's worth it..
