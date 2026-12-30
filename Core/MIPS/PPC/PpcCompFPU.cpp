@@ -525,10 +525,18 @@ void PpcJitBackend::CompIR_VecArith(IRInst inst) {
 
 // 2^52 + 2^31: an int x ^ 0x80000000 in its low word gives this plus x, exactly.
 static const double kIntToDoubleMagic = 4503601774854144.0;
+// 1 / 2^n for FCvtScaledSW.
+static const float kCvtScale[32] = {
+	1.0f, 1.0f / (1u << 1), 1.0f / (1u << 2), 1.0f / (1u << 3), 1.0f / (1u << 4), 1.0f / (1u << 5), 1.0f / (1u << 6), 1.0f / (1u << 7),
+	1.0f / (1u << 8), 1.0f / (1u << 9), 1.0f / (1u << 10), 1.0f / (1u << 11), 1.0f / (1u << 12), 1.0f / (1u << 13), 1.0f / (1u << 14), 1.0f / (1u << 15),
+	1.0f / (1u << 16), 1.0f / (1u << 17), 1.0f / (1u << 18), 1.0f / (1u << 19), 1.0f / (1u << 20), 1.0f / (1u << 21), 1.0f / (1u << 22), 1.0f / (1u << 23),
+	1.0f / (1u << 24), 1.0f / (1u << 25), 1.0f / (1u << 26), 1.0f / (1u << 27), 1.0f / (1u << 28), 1.0f / (1u << 29), 1.0f / (1u << 30), 1.0f / (1u << 31),
+};
 
 void PpcJitBackend::CompIR_FCvt(IRInst inst) {
 	switch (inst.op) {
 	case IROp::FCvtSW:
+	case IROp::FCvtScaledSW:
 	{
 		// (float)int: through the exact double, rounded once (frsp), like the C cast.
 		const s16 tmp = (s16)offsetof(MIPSState, sincostemp);
@@ -542,6 +550,12 @@ void PpcJitBackend::CompIR_FCvt(IRInst inst) {
 		LFD(F0, CTXREG, tmp);
 		FSUB(F0, F0, F1);
 		FRSP(F0, F0);
+		if (inst.op == IROp::FCvtScaledSW && (inst.src2 & 0x1F) != 0) {
+			// Then times 1 / 2^n, as a float: exact, so the same as the interpreter's float multiply.
+			MOVI2R(SCRATCH3, (u32)(uintptr_t)&kCvtScale[inst.src2 & 0x1F]);
+			LFS(F1, SCRATCH3, 0);
+			FMULS(F0, F0, F1);
+		}
 		StoreFPR(F0, inst.dest);
 		break;
 	}
@@ -602,7 +616,35 @@ void PpcJitBackend::CallFloatFunc(const void *func, IRReg dest, IRReg src) {
 	StoreFPR(F1, dest);
 }
 
+void PpcJitBackend::CompIR_VecPack(IRInst inst) {
+	switch (inst.op) {
+	case IROp::Vec2Unpack16To32:
+		// The low half to the top of dest, the high half kept in place in dest + 1.
+		LoadFPRBits(SCRATCH1, inst.src1);
+		SLWI(SCRATCH2, SCRATCH1, 16);
+		RLWINM(SCRATCH1, SCRATCH1, 0, 0, 15);
+		StoreFPRBits(SCRATCH2, inst.dest);
+		StoreFPRBits(SCRATCH1, inst.dest + 1);
+		break;
+
+	default:
+		CompIR_Generic(inst);
+		break;
+	}
+}
+
 void PpcJitBackend::CompIR_FSpecial(IRInst inst) {
+	if (inst.op == IROp::FHalfToFloat) {
+		// vfpu_h2f(u16) returns the float's bits, and touches nothing of ours.
+		LoadFPRBits(R3, inst.src1);
+		if (inst.src2)
+			SRWI(R3, R3, 16);
+		else
+			CLRLWI(R3, R3, 16);
+		QuickCallFunction((const void *)&vfpu_h2f);
+		StoreFPRBits(R3, inst.dest);
+		return;
+	}
 	// The VFPU's own functions, called directly rather than through the interpreter.
 	const void *func = nullptr;
 	switch (inst.op) {
