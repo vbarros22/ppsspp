@@ -94,6 +94,23 @@ private:
 	void CompIR_ValidateAddress(IRInst inst) override { CompIR_Generic(inst); }
 
 	void LoadGPR(PpcGen::PpcReg r, IRReg ir);
+	// The register cache: guest GPRs (and the IR temps) live in r14-r27 within a block. Every op's GPR
+	// operands are mapped before it's compiled, so code inside an op, branches and all, never changes
+	// which host register holds what.
+	void MapOperands(const IRInst &inst);
+	// The register holding ir: its cached one, or `scratch` with the value loaded into it.
+	PpcGen::PpcReg SrcGPR(IRReg ir, PpcGen::PpcReg scratch);
+	// Where to compute ir into: its cached register (marked dirty), or `scratch`. Pass the result to
+	// FinishDest after writing it.
+	PpcGen::PpcReg DestGPR(IRReg ir, PpcGen::PpcReg scratch);
+	void FinishDest(PpcGen::PpcReg r, IRReg ir);
+	// Stores dirty cached registers to MIPSState and leaves the cache as it was: for exit paths.
+	void WriteBackGPRs();
+	// Stores dirty cached registers and marks them clean.
+	void FlushGPRs();
+	// Forgets the cache: after something that may have changed MIPSState.
+	void DiscardGPRs();
+	int CachedHost(IRReg ir) const;
 	// FPRs (and VFPU registers, after them) as raw bits through a GPR, or as floats.
 	void LoadFPRBits(PpcGen::PpcReg r, IRReg ir);
 	void StoreFPRBits(PpcGen::PpcReg r, IRReg ir);
@@ -124,6 +141,16 @@ private:
 	// Set when the last IR instruction went through the interpreter (CompIR_Generic).
 	bool lastGeneric_ = false;
 	int logBlocks_ = 0;
+
+	static constexpr int NUM_CACHE_REGS = 14;  // r14-r27
+	struct CachedGPR {
+		IRReg ir;
+		bool used;
+		bool dirty;
+		int lastUse;
+	};
+	CachedGPR cache_[NUM_CACHE_REGS]{};
+	int opIndex_ = 0;
 };
 
 class PpcJit : public IRNativeJit {
