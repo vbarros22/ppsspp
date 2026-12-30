@@ -41,3 +41,12 @@ std::string GX2PreprocessVulkanGLSL(const char *src, size_t size);
 // Pixel shaders that write gl_FragDepth: CafeGLSL leaves Z_ORDER at EARLY_Z_THEN_LATE_Z, and Latte then still
 // tests the rasterized Z early, which with the fragment depth clamp is a placeholder (GTA LCS lost its world).
 void GX2FixPixelShaderZOrder(GX2PixelShader *ps);
+
+// CafeGLSL compiles (always GLSL_COMPILE_BLOCK) through the shader cache on the SD card: a source seen before
+// is read from its file instead of compiled. Free what these return with the matching GX2Free*Cached.
+void GX2SetShaderCacheDirectory(const char *dir);  // empty turns the cache off
+GX2ShaderMode GX2CompileVertexShaderCached(const char *source, GX2VertexShader **out, char *log, int logSize);
+GX2ShaderMode GX2CompilePixelShaderCached(const char *source, GX2PixelShader **out, char *log, int logSize);
+GX2ShaderMode GX2CompileShaderPairCached(const char *vsSource, const char *psSource, GX2VertexShader **vsOut, GX2PixelShader **psOut, char *log, int logSize);
+void GX2FreeVertexShaderCached(GX2VertexShader *s);
+void GX2FreePixelShaderCached(GX2PixelShader *s);

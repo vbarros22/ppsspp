@@ -32,7 +32,7 @@ GX2VertexShaderObj::GX2VertexShaderObj(VShaderID id, const char *code, bool useH
 	std::string src = GX2PreprocessVulkanGLSL(code, strlen(code));
 	char log[2048] = {};
 	GX2VertexShader *vs = nullptr;
-	GX2ShaderMode mode = CompileVertexShader(src.c_str(), GLSL_COMPILE_BLOCK, &vs, log, sizeof(log), GLSL_COMPILER_FLAG_NONE);
+	GX2ShaderMode mode = GX2CompileVertexShaderCached(src.c_str(), &vs, log, sizeof(log));
 	if (mode == GLSL_SHADER_MODE_ERROR || !vs) {
 		ERROR_LOG(Log::G3D, "GX2: vertex shader %s failed to compile:\n%s\n%s", id.Description().c_str(), log, src.c_str());
 		return;
@@ -74,7 +74,7 @@ GX2VertexShaderObj::GX2VertexShaderObj(VShaderID id, const char *code, bool useH
 }
 
 GX2VertexShaderObj::~GX2VertexShaderObj() {
-	FreeVertexShader(shader);
+	GX2FreeVertexShaderCached(shader);
 }
 
 std::string GX2VertexShaderObj::GetShaderString(DebugShaderStringType type) const {
@@ -89,7 +89,7 @@ GX2FragmentShaderObj::GX2FragmentShaderObj(FShaderID id, const char *code) : id_
 	std::string src = GX2PreprocessVulkanGLSL(code, strlen(code));
 	char log[2048] = {};
 	GX2PixelShader *ps = nullptr;
-	GX2ShaderMode mode = CompilePixelShader(src.c_str(), GLSL_COMPILE_BLOCK, &ps, log, sizeof(log), GLSL_COMPILER_FLAG_NONE);
+	GX2ShaderMode mode = GX2CompilePixelShaderCached(src.c_str(), &ps, log, sizeof(log));
 	if (mode == GLSL_SHADER_MODE_ERROR || !ps) {
 		ERROR_LOG(Log::G3D, "GX2: fragment shader %s failed to compile:\n%s\n%s", id.Description().c_str(), log, src.c_str());
 		return;
@@ -108,7 +108,7 @@ GX2FragmentShaderObj::GX2FragmentShaderObj(FShaderID id, const char *code) : id_
 }
 
 GX2FragmentShaderObj::~GX2FragmentShaderObj() {
-	FreePixelShader(shader);
+	GX2FreePixelShaderCached(shader);
 }
 
 std::string GX2FragmentShaderObj::GetShaderString(DebugShaderStringType type) const {

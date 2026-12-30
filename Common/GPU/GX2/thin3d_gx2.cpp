@@ -608,8 +608,8 @@ public:
 class GX2Pipeline : public Pipeline {
 public:
 	~GX2Pipeline() {
-		if (vs || ps)
-			FreeShaders(vs, ps);
+		GX2FreeVertexShaderCached(vs);
+		GX2FreePixelShaderCached(ps);
 		FreeGPU(fetchProgram);
 		if (depthStencil) depthStencil->Release();
 		if (blend) blend->Release();
@@ -921,7 +921,7 @@ Pipeline *GX2DrawContext::CreateGraphicsPipeline(const PipelineDesc &desc, const
 
 	GX2Pipeline *p = new GX2Pipeline();
 	char log[4096] = {};
-	GX2ShaderMode mode = CompileShaderPair(vsModule->source.c_str(), fsModule->source.c_str(), GLSL_COMPILE_BLOCK, &p->vs, &p->ps, log, sizeof(log), GLSL_COMPILER_FLAG_NONE);
+	GX2ShaderMode mode = GX2CompileShaderPairCached(vsModule->source.c_str(), fsModule->source.c_str(), &p->vs, &p->ps, log, sizeof(log));
 	if (mode == GLSL_SHADER_MODE_ERROR) {
 		ERROR_LOG(Log::G3D, "GX2: compiling pipeline '%s' failed:\n%s\n--- vs (%s) ---\n%s\n--- fs (%s) ---\n%s", tag, log,
 			vsModule->tag.c_str(), vsModule->source.c_str(), fsModule->tag.c_str(), fsModule->source.c_str());

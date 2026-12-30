@@ -189,6 +189,7 @@ add_library(Common STATIC
 	GPU/GPUBackendCommon.h
 	GPU/thin3d.cpp
 	GPU/GX2/thin3d_gx2.cpp
+	GPU/GX2/GX2ShaderCache.cpp
 	GPU/thin3d.h
 	GPU/thin3d_create.h
 	GPU/Shader.cpp
