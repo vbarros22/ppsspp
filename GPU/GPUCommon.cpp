@@ -3063,15 +3063,18 @@ int64_t g_wiiuPerfMark = 0;
 int g_wiiuPerfVerts = 0;
 int g_wiiuPerfDecVerts, g_wiiuPerfBboxVerts, g_wiiuPerfSoftVerts;
 
-// Vertices decoded by the steps (no handwritten decoder), by vertex type.
-static u32 g_stepTypes[16];
-static int g_stepVerts[16];
+// Vertex decoding and bounding box tests by vertex type (bit 24: a handwritten decoder; bit 31: a bounding
+// box test, by position and index format): vertices and time.
+static u32 g_decKeys[32];
+static int g_decVerts[32];
+static u64 g_decTicks[32];
 
-void WiiUPerfNoteStepVerts(u32 vtype, int count) {
-	for (int i = 0; i < 16; i++) {
-		if (g_stepVerts[i] == 0 || g_stepTypes[i] == vtype) {
-			g_stepTypes[i] = vtype;
-			g_stepVerts[i] += count;
+void WiiUPerfNoteDecode(u32 key, int count, u64 ticks) {
+	for (int i = 0; i < 32; i++) {
+		if (g_decVerts[i] == 0 || g_decKeys[i] == key) {
+			g_decKeys[i] = key;
+			g_decVerts[i] += count;
+			g_decTicks[i] += ticks;
 			return;
 		}
 	}
@@ -3094,27 +3097,32 @@ void WiiUPerfLog(int flips) {
 			g_wiiuPerfDecVerts / flips, g_wiiuPerfBboxVerts / flips, g_wiiuPerfSoftVerts / flips);
 	}
 	if (flips > 0) {
-		char buf[256];
+		const double ticksPerUs = (double)OSTimerClockSpeed / 1000000.0;
+		char buf[400];
 		int pos = 0;
-		for (int n = 0; n < 6; n++) {
+		bool used[32] = {};
+		for (int n = 0; n < 8; n++) {
 			int best = -1;
-			for (int i = 0; i < 16; i++) {
-				if (g_stepVerts[i] > 0 && (best < 0 || g_stepVerts[i] > g_stepVerts[best]))
+			for (int i = 0; i < 32; i++) {
+				if (g_decVerts[i] > 0 && !used[i] && (best < 0 || g_decTicks[i] > g_decTicks[best]))
 					best = i;
 			}
 			if (best < 0)
 				break;
-			pos += snprintf(buf + pos, sizeof(buf) - pos, " %06x:%d", g_stepTypes[best], g_stepVerts[best] / flips);
-			g_stepVerts[best] = -g_stepVerts[best];
+			used[best] = true;
+			const double us = (double)g_decTicks[best] / ticksPerUs;
+			pos += snprintf(buf + pos, sizeof(buf) - pos, " %08x:%d/%.1fms/%dns", g_decKeys[best], g_decVerts[best] / flips, us / 1000.0 / flips,
+				(int)(us * 1000.0 / g_decVerts[best]));
 			if (pos >= (int)sizeof(buf))
 				break;
 		}
 		if (pos > 0)
-			NOTICE_LOG(Log::G3D, "Perf verts per flip through the decoder steps, by vertex type:%s", buf);
+			NOTICE_LOG(Log::G3D, "Perf decode per flip, by type (verts/time/per vertex):%s", buf);
 	}
-	for (int i = 0; i < 16; i++) {
-		g_stepTypes[i] = 0;
-		g_stepVerts[i] = 0;
+	for (int i = 0; i < 32; i++) {
+		g_decKeys[i] = 0;
+		g_decVerts[i] = 0;
+		g_decTicks[i] = 0;
 	}
 	for (int i = 0; i < WPS_COUNT; i++) {
 		g_wiiuPerf[i] = 0;

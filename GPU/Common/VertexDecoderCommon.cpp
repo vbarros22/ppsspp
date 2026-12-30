@@ -39,7 +39,8 @@
 #include "GPU/Math3D.h"
 #include "GPU/Common/VertexDecoderCommon.h"
 #if PPSSPP_PLATFORM(WIIU)
-void WiiUPerfNoteStepVerts(u32 vtype, int count);
+#include <coreinit/time.h>
+void WiiUPerfNoteDecode(u32 key, int count, u64 ticks);
 #endif
 #include "GPU/Common/VertexDecoderHandwritten.h"
 
@@ -1528,13 +1529,18 @@ void VertexDecoder::DecodeVerts(u8 *decodedptr, const u8 *startPtr, const UVScal
 		UpdateFloatThroughBounds(startPtr, count);
 	}
 
+#if PPSSPP_PLATFORM(WIIU)
+	const OSTick perfStart = OSGetSystemTick();
+	const int perfCount = count;
+	struct PerfNote {
+		u32 key; int count; OSTick start;
+		~PerfNote() { WiiUPerfNoteDecode(key, count, (u64)(u32)(OSGetSystemTick() - start)); }
+	} perfNote{ (fmt_ & 0x00FFFFFF & ~GE_VTYPE_IDX_MASK) | (jitted_ ? 0x01000000u : 0u), perfCount, perfStart };
+#endif
 	if (jitted_ && !validateJit) {
 		// We've compiled the steps into optimized machine code, so just jump!
 		jitted_(startPtr, decodedptr, count, uvScaleOffset);
 	} else {
-#if PPSSPP_PLATFORM(WIIU)
-		WiiUPerfNoteStepVerts(fmt_ & 0x00FFFFFF & ~GE_VTYPE_IDX_MASK, count);
-#endif
 		const u8 *ptr = startPtr;
 		u8 *decoded = decodedptr;
 		prescaleUV_ = uvScaleOffset;
