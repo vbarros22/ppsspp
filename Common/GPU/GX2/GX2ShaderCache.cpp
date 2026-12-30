@@ -12,6 +12,7 @@
 
 #if PPSSPP_API(GX2)
 
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -416,6 +417,67 @@ void Report() {
 		INFO_LOG(Log::G3D, "GX2 shader cache: %u read (%llu ms), %u compiled (%llu ms), %u stored, %u write failures", g_hits, (unsigned long long)(g_readUs / 1000), g_misses, (unsigned long long)(g_compileUs / 1000), g_stores, g_failures);
 }
 
+// Test builds: compile on every hit too and log what differs from the file.
+constexpr bool kVerifyHits = false;
+
+template <typename S> void CompareCommon(const char *what, const S *a, const S *b) {
+	if (memcmp(&a->regs, &b->regs, sizeof(a->regs)) != 0) {
+		const uint32_t *ra = (const uint32_t *)&a->regs, *rb = (const uint32_t *)&b->regs;
+		for (size_t i = 0; i < sizeof(a->regs) / 4; i++)
+			if (ra[i] != rb[i])
+				WARN_LOG(Log::G3D, "GX2 shader cache verify %s: reg %d cached %08x compiled %08x", what, (int)i, ra[i], rb[i]);
+	}
+	if (a->mode != b->mode)
+		WARN_LOG(Log::G3D, "GX2 shader cache verify %s: mode %d vs %d", what, (int)a->mode, (int)b->mode);
+	if (a->size != b->size || memcmp(a->program, b->program, a->size) != 0)
+		WARN_LOG(Log::G3D, "GX2 shader cache verify %s: program differs (%u vs %u bytes)", what, a->size, b->size);
+	if (a->uniformBlockCount != b->uniformBlockCount || a->uniformVarCount != b->uniformVarCount || a->samplerVarCount != b->samplerVarCount || a->initialValueCount != b->initialValueCount || a->loopVarCount != b->loopVarCount)
+		WARN_LOG(Log::G3D, "GX2 shader cache verify %s: counts differ", what);
+	for (uint32_t i = 0; i < a->samplerVarCount && i < b->samplerVarCount; i++)
+		if (a->samplerVars[i].location != b->samplerVars[i].location || a->samplerVars[i].type != b->samplerVars[i].type || strcmp(a->samplerVars[i].name, b->samplerVars[i].name))
+			WARN_LOG(Log::G3D, "GX2 shader cache verify %s: sampler %d differs", what, (int)i);
+	for (uint32_t i = 0; i < a->uniformBlockCount && i < b->uniformBlockCount; i++)
+		if (a->uniformBlocks[i].offset != b->uniformBlocks[i].offset || a->uniformBlocks[i].size != b->uniformBlocks[i].size)
+			WARN_LOG(Log::G3D, "GX2 shader cache verify %s: block %d differs", what, (int)i);
+	if (memcmp(&a->gx2rBuffer, &b->gx2rBuffer, sizeof(a->gx2rBuffer)) != 0)
+		WARN_LOG(Log::G3D, "GX2 shader cache verify %s: gx2rBuffer differs (compiled flags %08x)", what, (unsigned)b->gx2rBuffer.flags);
+}
+
+void VerifyVertex(const char *source, const GX2VertexShader *cached) {
+	GX2VertexShader *vs = nullptr;
+	char log[256];
+	if (CompileVertexShader(source, GLSL_COMPILE_BLOCK, &vs, log, sizeof(log), GLSL_COMPILER_FLAG_NONE) == GLSL_SHADER_MODE_ERROR || !vs)
+		return;
+	CompareCommon("vs", cached, vs);
+	for (uint32_t i = 0; i < cached->attribVarCount && i < vs->attribVarCount; i++)
+		if (cached->attribVars[i].location != vs->attribVars[i].location)
+			WARN_LOG(Log::G3D, "GX2 shader cache verify vs: attrib %d differs", (int)i);
+	FreeVertexShader(vs);
+}
+
+void VerifyPixel(const char *source, const GX2PixelShader *cached) {
+	GX2PixelShader *ps = nullptr;
+	char log[256];
+	if (CompilePixelShader(source, GLSL_COMPILE_BLOCK, &ps, log, sizeof(log), GLSL_COMPILER_FLAG_NONE) == GLSL_SHADER_MODE_ERROR || !ps)
+		return;
+	CompareCommon("ps", cached, ps);
+	FreePixelShader(ps);
+}
+
+void VerifyPair(const char *vsSource, const char *psSource, GX2ShaderMode mode, const GX2VertexShader *cvs, const GX2PixelShader *cps) {
+	GX2VertexShader *vs = nullptr;
+	GX2PixelShader *ps = nullptr;
+	char log[256];
+	GX2ShaderMode m = CompileShaderPair(vsSource, psSource, GLSL_COMPILE_BLOCK, &vs, &ps, log, sizeof(log), GLSL_COMPILER_FLAG_NONE);
+	if (m == GLSL_SHADER_MODE_ERROR || !vs || !ps)
+		return;
+	if (m != mode)
+		WARN_LOG(Log::G3D, "GX2 shader cache verify pair: mode %d vs %d", (int)mode, (int)m);
+	CompareCommon("pair vs", cvs, vs);
+	CompareCommon("pair ps", cps, ps);
+	FreeShaders(vs, ps);
+}
+
 }  // namespace
 
 void GX2SetShaderCacheDirectory(const char *dir) {
@@ -434,6 +496,8 @@ GX2ShaderMode GX2CompileVertexShaderCached(const char *source, GX2VertexShader *
 	Reader r;
 	if (Load(key, KIND_VERTEX, data, r)) {
 		if (GX2VertexShader *s = ReadVertex(r)) {
+			if (kVerifyHits)
+				VerifyVertex(source, s);
 			g_owned.insert(s);
 			g_hits++;
 			timer.Add(&g_readUs);
@@ -464,6 +528,8 @@ GX2ShaderMode GX2CompilePixelShaderCached(const char *source, GX2PixelShader **o
 	Reader r;
 	if (Load(key, KIND_PIXEL, data, r)) {
 		if (GX2PixelShader *s = ReadPixel(r)) {
+			if (kVerifyHits)
+				VerifyPixel(source, s);
 			g_owned.insert(s);
 			g_hits++;
 			timer.Add(&g_readUs);
@@ -497,6 +563,8 @@ GX2ShaderMode GX2CompileShaderPairCached(const char *vsSource, const char *psSou
 		GX2VertexShader *vs = r.ok ? ReadVertex(r) : nullptr;
 		GX2PixelShader *ps = vs ? ReadPixel(r) : nullptr;
 		if (ps) {
+			if (kVerifyHits)
+				VerifyPair(vsSource, psSource, mode, vs, ps);
 			g_owned.insert(vs);
 			g_owned.insert(ps);
 			g_hits++;
