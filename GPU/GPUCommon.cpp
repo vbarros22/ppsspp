@@ -3063,6 +3063,20 @@ int64_t g_wiiuPerfMark = 0;
 int g_wiiuPerfVerts = 0;
 int g_wiiuPerfDecVerts, g_wiiuPerfBboxVerts, g_wiiuPerfSoftVerts;
 
+// Vertices decoded by the steps (no handwritten decoder), by vertex type.
+static u32 g_stepTypes[16];
+static int g_stepVerts[16];
+
+void WiiUPerfNoteStepVerts(u32 vtype, int count) {
+	for (int i = 0; i < 16; i++) {
+		if (g_stepVerts[i] == 0 || g_stepTypes[i] == vtype) {
+			g_stepTypes[i] = vtype;
+			g_stepVerts[i] += count;
+			return;
+		}
+	}
+}
+
 void WiiUPerfLog(int flips) {
 	static const char *const names[WPS_COUNT] = {
 		"outside", "GE", "prim", "fbo", "bbox", "submit", "flush", "decode", "inds", "tex", "state", "shader", "soft", "draw", "spline", "copy", "unif",
@@ -3078,6 +3092,29 @@ void WiiUPerfLog(int flips) {
 		}
 		NOTICE_LOG(Log::G3D, "Perf GE stages per flip (ms/calls):%s, copied %d KB, verts decoded %d bbox %d soft %d", buf, g_wiiuPerfVerts / 1024 / flips,
 			g_wiiuPerfDecVerts / flips, g_wiiuPerfBboxVerts / flips, g_wiiuPerfSoftVerts / flips);
+	}
+	if (flips > 0) {
+		char buf[256];
+		int pos = 0;
+		for (int n = 0; n < 6; n++) {
+			int best = -1;
+			for (int i = 0; i < 16; i++) {
+				if (g_stepVerts[i] > 0 && (best < 0 || g_stepVerts[i] > g_stepVerts[best]))
+					best = i;
+			}
+			if (best < 0)
+				break;
+			pos += snprintf(buf + pos, sizeof(buf) - pos, " %06x:%d", g_stepTypes[best], g_stepVerts[best] / flips);
+			g_stepVerts[best] = -g_stepVerts[best];
+			if (pos >= (int)sizeof(buf))
+				break;
+		}
+		if (pos > 0)
+			NOTICE_LOG(Log::G3D, "Perf verts per flip through the decoder steps, by vertex type:%s", buf);
+	}
+	for (int i = 0; i < 16; i++) {
+		g_stepTypes[i] = 0;
+		g_stepVerts[i] = 0;
 	}
 	for (int i = 0; i < WPS_COUNT; i++) {
 		g_wiiuPerf[i] = 0;

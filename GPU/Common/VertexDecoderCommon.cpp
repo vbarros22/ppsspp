@@ -38,6 +38,9 @@
 #include "GPU/ge_constants.h"
 #include "GPU/Math3D.h"
 #include "GPU/Common/VertexDecoderCommon.h"
+#if PPSSPP_PLATFORM(WIIU)
+void WiiUPerfNoteStepVerts(u32 vtype, int count);
+#endif
 #include "GPU/Common/VertexDecoderHandwritten.h"
 
 static const u8 tcsize[4] = { 0, 2, 4, 8 }, tcalign[4] = { 0, 1, 2, 4 };
@@ -1529,6 +1532,9 @@ void VertexDecoder::DecodeVerts(u8 *decodedptr, const u8 *startPtr, const UVScal
 		// We've compiled the steps into optimized machine code, so just jump!
 		jitted_(startPtr, decodedptr, count, uvScaleOffset);
 	} else {
+#if PPSSPP_PLATFORM(WIIU)
+		WiiUPerfNoteStepVerts(fmt_ & 0x00FFFFFF & ~GE_VTYPE_IDX_MASK, count);
+#endif
 		const u8 *ptr = startPtr;
 		u8 *decoded = decodedptr;
 		prescaleUV_ = uvScaleOffset;
