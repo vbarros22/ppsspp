@@ -344,6 +344,8 @@ struct AddressSpace {
 	bool IsValidAddress(u32 address) const;
 	bool IsValid2AlignedAddress(u32 address) const;
 	bool IsValid4AlignedAddress(u32 address) const;
+	// How much of size bytes from the address is memory (contiguous on the host too).
+	u32 ClampValidSizeAt(u32 address, u32 size) const;
 	bool IsMediaEngine() const { return edramSize != 0; }
 
 	u8 *GetPointerUnchecked(u32 address) const {
@@ -454,6 +456,11 @@ inline void MemcpyUnchecked(const u32 to_address, const void *from_data, const u
 inline void MemcpyUnchecked(const u32 to_address, const u32 from_address, const u32 len) {
 	MemcpyUnchecked(GetPointerWriteUnchecked(to_address), from_address, len);
 }
+
+// A write as the PSP does it whatever the access size: the CPU, the DMAC and the colour conversion all write
+// through the depth mirrors' layouts (pspautotests video/mpeg/cscmirror). Where those apply (DepthMirrorsActive),
+// goes a run of 32 aligned bytes at a time, which the layouts keep together; elsewhere it's MemcpyUnchecked.
+void MemcpyDepthMirrored(u32 to_address, const void *from_data, u32 len);
 
 inline bool AddressesEqualAfterMask(const u32 address1, const u32 address2) {
 	return (address1 & 0x3FFFFFFF) == (address2 & 0x3FFFFFFF);

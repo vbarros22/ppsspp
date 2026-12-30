@@ -133,6 +133,13 @@ static void BuildGeneralPage(SettingsPage *page) {
 	using namespace UI;
 	SettingsPageHost *host = page->Host();
 
+	page->Header();
+	page->Setting(&g_Config.bShowDeveloperMenu);
+	page->Custom("Debug overlay", [host](UI::ViewGroup *parent) -> UI::View * {
+		AddOverlayList(parent, host->PageScreenManager());
+		return parent->GetViewByIndex(parent->GetNumSubviews() - 1);
+	});
+
 	page->Header({ I18NCat::SYSTEM, "CPU Core" });
 
 	bool canUseJit = System_GetPropertyBool(SYSPROP_CAN_JIT);
@@ -157,15 +164,15 @@ static void BuildGeneralPage(SettingsPage *page) {
 	page->Setting(&g_Config.bEnableFPUExceptionTraps);
 	// Experimental, so not translated yet.
 	page->Setting(&g_Config.bEmulateMediaEngine);
+	// Takes effect the next time a game starts.
+	page->Setting(&g_Config.bSASMixingThread);
+	// Off, the CPU cores check every memory access, for exact reports of bad ones. Costs a lot of speed.
+	page->Setting(&g_Config.bFastMemory).OnChange([](UI::EventParams &e) {
+		OnJitAffectingSetting(e);
+	});
 
 	page->Choice("JIT debug tools").OpensScreen().OnClick([host](UI::EventParams &e) {
 		OnJitDebugTools(host);
-	});
-	page->Setting(&g_Config.bShowDeveloperMenu);
-
-	page->Custom("Debug overlay", [host](UI::ViewGroup *parent) -> UI::View * {
-		AddOverlayList(parent, host->PageScreenManager());
-		return parent->GetViewByIndex(parent->GetNumSubviews() - 1);
 	});
 
 	page->Header({ I18NCat::MAINSETTINGS, "General" });
@@ -195,16 +202,19 @@ static void BuildGeneralPage(SettingsPage *page) {
 		page->Setting(&g_Config.bGpuLogProfiler);
 	}
 
+	page->Setting(&g_Config.bAutoSaveLoadSymbols);
+
 	auto debuggerAllowed = [] {
 		return !WebServerStopped(WebServerFlags::DEBUGGER);
 	};
+
+	page->Header({ I18NCat::DEVELOPER, "Remote debugger" });
 	page->Bool("Allow remote debugger", debuggerAllowed, &SetRemoteDebuggerAllowed).EnabledFunc([] {
 		return !WebServerStopping(WebServerFlags::DEBUGGER);
 	});
 	page->Setting(&g_Config.bRemoteDebuggerLocal).EnabledFunc(debuggerAllowed);
 
-	page->Setting(&g_Config.bAutoSaveLoadSymbols);
-
+	page->Header();
 	page->Choice("GPI/GPO switches/LEDs").OnClick([host](UI::EventParams &e) {
 		host->PageScreenManager()->push(new GPIGPOScreen(T(I18NCat::DEVELOPER, "GPI/GPO switches/LEDs")));
 	});
@@ -298,6 +308,9 @@ static void BuildHLEPage(SettingsPage *page) {
 	using namespace UI;
 
 	page->Setting(&g_Config.bUseOldAtrac);
+	page->Setting(&g_Config.bLLEUtilityDialogs).EnabledFunc([] {
+		return !PSP_IsInited();
+	});
 
 	auto addModule = [page](int *flags, DisableHLEFlags flag, const char *modname) {
 		page->Custom(SettingText::Raw(modname), [flags, flag, modname](UI::ViewGroup *parent) -> UI::View * {
@@ -507,6 +520,13 @@ static void BuildGraphicsPage(SettingsPage *page) {
 
 	page->Setting(&g_Config.iDisplayRefreshRate);
 
+	page->Setting(&g_Config.iDepthRasterMode).Disabled(&g_Config.bSoftwareRendering).Setup([](View *view) {
+		PopupMultiChoice *depthRasterMode = static_cast<PopupMultiChoice *>(view);
+		depthRasterMode->SetDefault(DefaultDepthRaster());
+		depthRasterMode->SetChoiceIcon(3, ImageID("I_WARNING"));  // It's a performance trap.
+	});
+
+	// Shown on every backend: the overlays setting is how you get back into Vulkan when one crashes it.
 	page->Header({ I18NCat::GRAPHICS, "Vulkan" });
 	page->Setting(&g_Config.bVulkanDisableImplicitLayers);
 
@@ -523,22 +543,10 @@ static void BuildGraphicsPage(SettingsPage *page) {
 		});
 	}
 
-	page->Setting(&g_Config.iDepthRasterMode).Disabled(&g_Config.bSoftwareRendering).Setup([](View *view) {
-		PopupMultiChoice *depthRasterMode = static_cast<PopupMultiChoice *>(view);
-		depthRasterMode->SetDefault(DefaultDepthRaster());
-		depthRasterMode->SetChoiceIcon(3, ImageID("I_WARNING"));  // It's a performance trap.
-	});
-
-	page->Header("Ubershaders");
 	if (draw->GetShaderLanguageDesc().bitwiseOps && !draw->GetBugs().Has(Draw::Bugs::UNIFORM_INDEXING_BROKEN)) {
 		// If the above if fails, the checkbox is redundant since it'll be force disabled anyway.
+		page->Header("Ubershaders");
 		page->Setting(&g_Config.bUberShaderVertex);
-	}
-
-	// Experimental, allow some VR features without OpenXR
-	if (GetGPUBackend() == GPUBackend::OPENGL) {
-		page->Header({ I18NCat::VR, "Virtual reality" });
-		page->Setting(&g_Config.bForceVR);
 	}
 
 	// Experimental, will move to main graphics settings later.
@@ -626,8 +634,8 @@ void BuildDeveloperToolsPage(SettingsPage *page) {
 	};
 
 	link({ I18NCat::MAINSETTINGS, "General" }, &BuildGeneralPage);
-	link({ I18NCat::DEVELOPER, "Texture Replacement" }, &BuildTextureReplacementPage);
 	link({ I18NCat::MAINSETTINGS, "Graphics" }, &BuildGraphicsPage);
+	link({ I18NCat::DEVELOPER, "Texture Replacement" }, &BuildTextureReplacementPage);
 	link({ I18NCat::MAINSETTINGS, "Networking" }, &BuildNetworkPage);
 	link({ I18NCat::MAINSETTINGS, "Audio" }, &BuildAudioPage);
 	link({ I18NCat::DEVELOPER, "Tests" }, &BuildTestsPage);

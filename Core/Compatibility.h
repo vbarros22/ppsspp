@@ -89,6 +89,7 @@ struct CompatFlags {
 	bool DisableFirstFrameReadback;
 	bool MpegAvcWarmUp;
 	bool BlueToAlpha;
+	bool NoBlueToAlphaWithFetch;
 	bool CenteredLines;
 	bool ZZT3SelectHack;
 	bool AllowLargeFBTextureOffsets;
@@ -130,12 +131,14 @@ struct CompatFlags {
 	bool FastEmulatedGPU;
 	bool CorrectCullAfterClip;
 	bool ScreenLinearColors;
+	bool HideOtherGamesSaveData;
 	float SpriteBorderFix;
 	bool TextureCLUTInShader;
 	bool DisableRangeCulling;
 	bool BlockTransferReadbackSmall;
 	bool SelfTextureCopyTracksDraws;
-	bool TolerantDepthEqual;
+	bool SelfTextureShareCopy;
+	bool SnapVertexXY;
 	bool TruncateBilinear;
 	bool DepthCLUTIntoHalves;
 	bool AccurateSplines;
@@ -173,6 +176,9 @@ public:
 	const VRCompat &vrCompat() const { return vrCompat_; }
 
 	void Load(const std::string &gameID);
+	// compatvr.ini, for the game Load() was given. Load() does it on VR; the 3D camera hacks call this
+	// when they're turned on. Does nothing after the first time.
+	void LoadVR();
 	// No flags at all.
 	void Clear();
 
@@ -194,6 +200,8 @@ private:
 
 	CompatFlags flags_{};
 	VRCompat vrCompat_{};
+	std::string gameID_;
+	bool vrLoaded_ = false;
 	std::set<std::string> ignored_;
 	std::string activeList_;
 	std::vector<std::string> filesLoaded_;

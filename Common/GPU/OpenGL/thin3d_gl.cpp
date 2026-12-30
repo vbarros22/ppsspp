@@ -376,6 +376,14 @@ public:
 		return frameCount_;
 	}
 
+	int GetCurrentPassDrawCount() const override {
+		return renderManager_.GetCurrentPassDrawCount();
+	}
+
+	void WaitForPreviousPasses() override {
+		renderManager_.WaitForPreviousPasses();
+	}
+
 	void UpdateBuffer(Buffer *buffer, const uint8_t *data, size_t offset, size_t size, UpdateBufferFlags flags) override;
 	void UpdateTextureLevels(Texture *texture, const uint8_t **data, TextureCallback initDataCallback, int numLevels) override;
 	void UpdateTextureRegions(Texture *texture, int level, const TextureRegionUpdate *regions, int numRegions) override;
@@ -573,8 +581,16 @@ OpenGLContext::OpenGLContext(bool canChangeSwapInterval) : renderManager_(frameT
 	caps_.setMaxFrameLatencySupported = true;
 	caps_.dualSourceBlend = gl_extensions.ARB_blend_func_extended || gl_extensions.EXT_blend_func_extended;
 	caps_.anisoSupported = gl_extensions.EXT_texture_filter_anisotropic;
-	caps_.framebufferCopySupported = gl_extensions.OES_copy_image || gl_extensions.NV_copy_image || gl_extensions.EXT_copy_image || gl_extensions.ARB_copy_image;
-	caps_.framebufferBlitSupported = gl_extensions.NV_framebuffer_blit || gl_extensions.ARB_framebuffer_object || gl_extensions.GLES3;
+	// Must match the functions that GLQueueRunner::PerformCopy can call in each build.
+#if !defined(USING_GLES2)
+	caps_.framebufferCopySupported = gl_extensions.ARB_copy_image || gl_extensions.NV_copy_image;
+#elif defined(__ANDROID__)
+	// CheckGLExtensions points glCopyImageSubDataOES at the NV or EXT function if needed.
+	caps_.framebufferCopySupported = gl_extensions.OES_copy_image || gl_extensions.NV_copy_image || gl_extensions.EXT_copy_image;
+#else
+	caps_.framebufferCopySupported = gl_extensions.OES_copy_image;
+#endif
+	caps_.framebufferBlitSupported = gl_extensions.blitFramebuffer || gl_extensions.NV_framebuffer_blit;
 	caps_.framebufferDepthBlitSupported = caps_.framebufferBlitSupported;
 	caps_.framebufferStencilBlitSupported = caps_.framebufferBlitSupported;
 	caps_.depthClampSupported = gl_extensions.ARB_depth_clamp || gl_extensions.EXT_depth_clamp;
@@ -657,6 +673,9 @@ OpenGLContext::OpenGLContext(bool canChangeSwapInterval) : renderManager_(frameT
 		// See https://github.com/hrydgard/ppsspp/commit/8974cd675e538f4445955e3eac572a9347d84232
 		// TODO: Should this workaround be removed for newer devices/drivers?
 		bugs_.Infest(Bugs::PVR_GENMIPMAP_HEIGHT_GREATER);
+		// Dragon Ball Z: Tenkaichi Tag Team's blur covered the characters when its palette lookup was a pass of its
+		// own. A glFlush between the passes doesn't help, a fence does. Seen on BXM-8-256.
+		bugs_.Infest(Bugs::PVR_MISSING_PASS_DEPENDENCY);
 	}
 
 	if (caps_.vendor == GPUVendor::VENDOR_QUALCOMM) {
@@ -669,6 +688,11 @@ OpenGLContext::OpenGLContext(bool canChangeSwapInterval) : renderManager_(frameT
 		// Depth copied by drawing it from a depth texture comes out slightly off, even with highp everywhere, so a
 		// later EQUAL test against it fails. Colin McRae Rally lost the shading it multiplies onto its ground. Seen
 		// on Adreno 630 and 506. A depth blit is exact.
+		bugs_.Infest(Bugs::RASTER_DEPTH_COPY_INEXACT);
+	}
+
+	if (caps_.vendor == GPUVendor::VENDOR_ARM) {
+		// The same on Mali-G57: Silent Hill: Origins lost its flashlight shadows.
 		bugs_.Infest(Bugs::RASTER_DEPTH_COPY_INEXACT);
 	}
 
@@ -699,6 +723,7 @@ OpenGLContext::OpenGLContext(bool canChangeSwapInterval) : renderManager_(frameT
 			shaderLanguageDesc_.texture3D = "texture";
 			shaderLanguageDesc_.glslES30 = true;
 			shaderLanguageDesc_.bitwiseOps = true;
+			shaderLanguageDesc_.floatBitCasts = true;
 			shaderLanguageDesc_.texelFetch = "texelFetch";
 			shaderLanguageDesc_.varying_vs = "out";
 			shaderLanguageDesc_.varying_fs = "in";
@@ -723,6 +748,7 @@ OpenGLContext::OpenGLContext(bool canChangeSwapInterval) : renderManager_(frameT
 			shaderLanguageDesc_.texture3D = "texture";
 			shaderLanguageDesc_.glslES30 = true;
 			shaderLanguageDesc_.bitwiseOps = true;
+			shaderLanguageDesc_.floatBitCasts = true;
 			shaderLanguageDesc_.texelFetch = "texelFetch";
 			shaderLanguageDesc_.varying_vs = "out";
 			shaderLanguageDesc_.varying_fs = "in";
@@ -732,7 +758,10 @@ OpenGLContext::OpenGLContext(bool canChangeSwapInterval) : renderManager_(frameT
 			shaderLanguageDesc_.fragColor0 = "fragColor0";
 			shaderLanguageDesc_.texture = "texture";
 			shaderLanguageDesc_.texture3D = "texture";
+			shaderLanguageDesc_.glslES30 = true;  // GLSL 1.30 has "flat" and switch.
 			shaderLanguageDesc_.bitwiseOps = true;
+			// Only core from GLSL 3.30. Panfrost stops at GL 3.1, for example.
+			shaderLanguageDesc_.floatBitCasts = gl_extensions.ARB_shader_bit_encoding;
 			shaderLanguageDesc_.texelFetch = "texelFetch";
 			shaderLanguageDesc_.varying_vs = "out";
 			shaderLanguageDesc_.varying_fs = "in";
@@ -1278,7 +1307,9 @@ void OpenGLContext::ApplySamplers() {
 		GLenum magFilt = samp->magFilt;
 		GLenum minFilt = tex->numMips > 1 ? samp->mipMinFilt : samp->minFilt;
 		renderManager_.SetTextureSampler(i, wrapS, wrapT, magFilt, minFilt, 0.0f);
-		renderManager_.SetTextureLod(i, 0.0, (float)(tex->numMips - 1), 0.0);
+		if (caps_.samplerLodControl) {
+			renderManager_.SetTextureLod(i, 0.0, (float)(tex->numMips - 1), 0.0);
+		}
 	}
 }
 

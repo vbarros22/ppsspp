@@ -67,6 +67,12 @@
 #define TEXCACHE_MIN_PRESSURE 128 * 1024 * 1024
 #define TEXCACHE_SECOND_MIN_PRESSURE 32 * 1024 * 1024
 
+// Decimate() only evicts textures unused for TEXTURE_SECOND_KILL_AGE frames, so a texture rewritten many
+// times per frame fills the secondary cache with versions faster than they age. Above either of these,
+// the least recently used ones go right away.
+#define TEXCACHE_SECOND_MAX_BYTES 128 * 1024 * 1024
+#define TEXCACHE_SECOND_MAX_ENTRIES 4096
+
 static bool MatchFramebuffer(const TextureDefinition &entry, VirtualFramebuffer *framebuffer, u32 texaddrOffset, RasterChannel channel, bool useBufferedRendering, FramebufferMatchInfo *matchInfo);
 static bool GetBestFramebufferCandidate(FramebufferManagerCommon *fbManager, const TextureDefinition &entry, u32 texAddrOffset, AttachCandidate *bestCandidate, const char *context);
 
@@ -125,6 +131,15 @@ TextureCacheCommon::~TextureCacheCommon() {
 
 void TextureCacheCommon::StartFrame() {
 	ForgetLastTexture();
+	depalPassFrame_++;
+	for (size_t i = 0; i < depalPasses_.size(); ) {
+		if (depalPassFrame_ - depalPasses_[i].frame > 60) {
+			depalPasses_[i].fbo->Release();
+			depalPasses_.erase(depalPasses_.begin() + i);
+		} else {
+			i++;
+		}
+	}
 	clutTextureCache_.Decimate();
 	replacementTimeThisFrame_ = 0.0;
 
@@ -579,7 +594,9 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
 		// A texture with an indexed replacement for the GPU gets its colors in the shader too.
 		const bool gpuIndexed = isClut8Or4 && !gpuIndexedKeys_.empty() && clutRenderAddress_ == 0xFFFFFFFF &&
 			gpuIndexedKeys_.count(TexCacheEntry::CacheKey(texaddr, texFormat, dim, 0)) != 0;
-		if (isClut8Or4 && ((PSP_CoreParameter().compat.flags().TextureCLUTInShader && !replacer_.Enabled()) || gpuIndexed)) {
+		// The shader looks the index up with integer ops, which GLSL 1.00 doesn't have.
+		const bool shaderCanLookUp = draw_->GetShaderLanguageDesc().bitwiseOps;
+		if (isClut8Or4 && shaderCanLookUp && ((PSP_CoreParameter().compat.flags().TextureCLUTInShader && !replacer_.Enabled()) || gpuIndexed)) {
 			if (clutLastFormat_ != gstate.clutformat) {
 				// We update here because the clut format can be specified after the load.
 				// TODO: Unify this as far as possible (I think only GLES backend really needs its own implementation due to different component order).
@@ -795,6 +812,7 @@ TextureApplyResult TextureCacheCommon::ApplyTexture(bool doBind) {
 							secondCache_[secondKeyOld].reset(entry);
 							// Forget the entry.
 							entry = nullptr;
+							LimitSecondCache();
 						} else {
 							// This is expected with video, multiple black frames for example. However, shouldn't really happen much with
 							// other stuff like Gran Turismo or Gods Eater font rendering unless there are hash collisions..
@@ -1197,6 +1215,37 @@ void TextureCacheCommon::Decimate(const TexCacheEntry *const exceptThisOne, bool
 	}
 
 	replacer_.Decimate(forcePressure ? ReplacerDecimateMode::FORCE_PRESSURE : ReplacerDecimateMode::NEW_FRAME);
+}
+
+void TextureCacheCommon::LimitSecondCache() {
+	// Summing the sizes walks the whole cache, so only do it every so often.
+	if (secondCache_.size() < TEXCACHE_SECOND_MAX_ENTRIES && (secondCache_.size() & 31) != 0) {
+		return;
+	}
+	s64 sizeEstimate = SecondCacheSizeEstimate();
+	if (secondCache_.size() < TEXCACHE_SECOND_MAX_ENTRIES && sizeEstimate < TEXCACHE_SECOND_MAX_BYTES) {
+		return;
+	}
+
+	// Down to half, so this doesn't run again on the next few inserts.
+	std::vector<TexCache::iterator> byAge;
+	byAge.reserve(secondCache_.size());
+	for (TexCache::iterator iter = secondCache_.begin(); iter != secondCache_.end(); ++iter) {
+		byAge.push_back(iter);
+	}
+	std::sort(byAge.begin(), byAge.end(), [](const TexCache::iterator &a, const TexCache::iterator &b) {
+		return a->second->lastFrame < b->second->lastFrame;
+	});
+	const size_t had = secondCache_.size();
+	for (TexCache::iterator iter : byAge) {
+		if (secondCache_.size() <= TEXCACHE_SECOND_MAX_ENTRIES / 2 && sizeEstimate <= TEXCACHE_SECOND_MAX_BYTES / 2) {
+			break;
+		}
+		sizeEstimate -= iter->second->EstimateTexMemoryUsage();
+		ReleaseTexture(iter->second.get(), true);
+		secondCache_.erase(iter);
+	}
+	DEBUG_LOG(Log::TexCache, "Second texture cache over its limit, dropped %d of %d textures", (int)(had - secondCache_.size()), (int)had);
 }
 
 bool TextureCacheCommon::IsVideo(u32 texaddr) const {
@@ -2530,6 +2579,60 @@ static bool CanUseSmoothClut8(const GEState &gstate, GEBufferFormat framebufferF
 	}
 }
 
+TextureCacheCommon::DepalPassEntry *TextureCacheCommon::FindDepalPass(const VirtualFramebuffer *source, GETextureFormat texFormat, u32 clutMode) {
+	for (DepalPassEntry &entry : depalPasses_) {
+		// The source's bind count goes up whenever it's rendered to again. Other writes call InvalidateDepalPasses.
+		if (entry.frame == depalPassFrame_ && entry.source == source && entry.address == source->fb_address && entry.bindSeq == source->colorBindSeq &&
+			entry.clutHash == clutHash_ && entry.clutMode == clutMode && entry.texFormat == texFormat) {
+			return &entry;
+		}
+	}
+	return nullptr;
+}
+
+TextureCacheCommon::DepalPassEntry *TextureCacheCommon::NewDepalPass(const VirtualFramebuffer *source, GETextureFormat texFormat, u32 clutMode, int width, int height) {
+	// Reuse a target of the right size that this frame hasn't used.
+	DepalPassEntry *entry = nullptr;
+	for (DepalPassEntry &e : depalPasses_) {
+		if (e.frame != depalPassFrame_ && e.fbo->Width() == width && e.fbo->Height() == height && e.fbo->Layers() == source->fbo->Layers()) {
+			entry = &e;
+			break;
+		}
+	}
+	if (!entry) {
+		Draw::Framebuffer *fbo = draw_->CreateFramebuffer({ width, height, 1, source->fbo->Layers(), 0, false, "depal_pass" });
+		if (!fbo) {
+			return nullptr;
+		}
+		depalPasses_.push_back(DepalPassEntry{});
+		entry = &depalPasses_.back();
+		entry->fbo = fbo;
+	}
+	entry->source = source;
+	entry->address = source->fb_address;
+	entry->bindSeq = source->colorBindSeq;
+	entry->clutHash = clutHash_;
+	entry->clutMode = clutMode;
+	entry->texFormat = texFormat;
+	entry->frame = depalPassFrame_;
+	return entry;
+}
+
+void TextureCacheCommon::InvalidateDepalPasses(const VirtualFramebuffer *source) {
+	for (DepalPassEntry &entry : depalPasses_) {
+		if (entry.source == source) {
+			entry.source = nullptr;
+		}
+	}
+}
+
+void TextureCacheCommon::ClearDepalPasses() {
+	for (DepalPassEntry &entry : depalPasses_) {
+		entry.fbo->Release();
+	}
+	depalPasses_.clear();
+}
+
 void TextureCacheCommon::ApplyTextureFramebuffer(VirtualFramebuffer *framebuffer, GETextureFormat texFormat, RasterChannel channel) {
 	Draw2DPipeline *textureShader = nullptr;
 	const uint32_t clutMode = gstate.clutformat & 0xFFFFFF;
@@ -2546,13 +2649,26 @@ void TextureCacheCommon::ApplyTextureFramebuffer(VirtualFramebuffer *framebuffer
 		!gstate_c.curTextureIs3D &&
 		draw_->GetShaderLanguageDesc().bitwiseOps;
 
-	switch (draw_->GetShaderLanguageDesc().shaderLanguage) {
-	case ShaderLanguage::GLSL_1xx:
-		// Force off for now, in case <= GLSL 1.20 or GLES 2, which don't support switch-case.
+	// With filtering, the shader filters by hand: four texel and four palette lookups per pixel. A separate pass
+	// converts each pixel once and lets the hardware filter the result, which is what the GE does too (look up,
+	// then filter). DBZ Tenkaichi Tag Team's full-screen blur passes at 3x on an Adreno 615: 10.3s against 7.0s
+	// for 15 emulated seconds. The pass is made only where the render pass has no draws yet, so that on tiled
+	// GPUs it doesn't cost a store and reload of the current target, and then kept: later draws in the frame
+	// that read the same framebuffer with the same CLUT use it, wherever they are.
+	DepalPassEntry *depalPass = nullptr;
+	bool makeDepalPass = false;
+	if (useShaderDepal && need_depalettize && texFormat != GE_TFMT_CLUT8 && gstate.isMagnifyFilteringEnabled() &&
+		framebuffer->fbo && framebuffer->fbo->MultiSampleLevel() == 0) {
+		depalPass = FindDepalPass(framebuffer, texFormat, clutMode);
+		makeDepalPass = !depalPass && draw_->GetCurrentPassDrawCount() == 0;
+		if (depalPass || makeDepalPass) {
+			useShaderDepal = false;
+		}
+	}
+
+	if (!draw_->GetShaderLanguageDesc().glslES30) {
+		// GLSL 1.20 and GLES 2 don't support switch-case, even with EXT_gpu_shader4 for the integer math.
 		useShaderDepal = false;
-		break;
-	default:
-		break;
 	}
 
 	const GEPaletteFormat clutFormat = gstate.getClutPaletteFormat();
@@ -2662,7 +2778,13 @@ void TextureCacheCommon::ApplyTextureFramebuffer(VirtualFramebuffer *framebuffer
 		float v1 = 0.0f;
 		float u2 = depalWidth / halves;
 		float v2 = framebuffer->renderHeight;
-		if (bounds.minV < bounds.maxV) {
+		// A kept conversion covers the whole framebuffer, for the draws after this one.
+		if (makeDepalPass) {
+			depalPass = NewDepalPass(framebuffer, texFormat, clutMode, depalWidth, framebuffer->renderHeight);
+		}
+		if (depalPass) {
+			// Nothing to crop.
+		} else if (bounds.minV < bounds.maxV) {
 			u1 = floorf((bounds.minU + gstate_c.curTextureXOffset) / uDiv) * framebuffer->renderScaleFactor;
 			v1 = (bounds.minV + gstate_c.curTextureYOffset) * framebuffer->renderScaleFactor;
 			u2 = ceilf((bounds.maxU + gstate_c.curTextureXOffset) / uDiv) * framebuffer->renderScaleFactor;
@@ -2671,35 +2793,39 @@ void TextureCacheCommon::ApplyTextureFramebuffer(VirtualFramebuffer *framebuffer
 			gstate_c.Dirty(DIRTY_TEXTURE_PARAMS);
 		}
 
-		Draw::Framebuffer *depalFBO = framebufferManager_->GetTempFBO(TempFBO::DEPAL, depalWidth, framebuffer->renderHeight);
-		draw_->BindTexture(0, nullptr);
-		draw_->BindTexture(1, nullptr);
-		draw_->BindFramebufferAsRenderTarget(depalFBO, { Draw::RPAction::DONT_CARE, Draw::RPAction::DONT_CARE, Draw::RPAction::DONT_CARE }, "Depal");
-		draw_->InvalidateFramebuffer(Draw::FB_INVALIDATION_STORE, Draw::Aspect::DEPTH_BIT | Draw::Aspect::STENCIL_BIT);
-		draw_->SetScissorRect(u1 * halves, v1, (u2 - u1) * halves, v2 - v1);
-		Draw::Viewport viewport{ 0.0f, 0.0f, (float)depalWidth, (float)framebuffer->renderHeight, 0.0f, 1.0f };
-		draw_->SetViewport(viewport);
+		Draw::Framebuffer *depalFBO = depalPass ? depalPass->fbo : framebufferManager_->GetTempFBO(TempFBO::DEPAL, depalWidth, framebuffer->renderHeight);
+		if (makeDepalPass || !depalPass) {
+			draw_->BindTexture(0, nullptr);
+			draw_->BindTexture(1, nullptr);
+			draw_->BindFramebufferAsRenderTarget(depalFBO, { Draw::RPAction::DONT_CARE, Draw::RPAction::DONT_CARE, Draw::RPAction::DONT_CARE }, "Depal");
+			if (makeDepalPass && draw_->GetBugs().Has(Draw::Bugs::PVR_MISSING_PASS_DEPENDENCY)) {
+				draw_->WaitForPreviousPasses();
+			}
+			draw_->InvalidateFramebuffer(Draw::FB_INVALIDATION_STORE, Draw::Aspect::DEPTH_BIT | Draw::Aspect::STENCIL_BIT);
+			draw_->SetScissorRect(u1 * halves, v1, (u2 - u1) * halves, v2 - v1);
+			Draw::Viewport viewport{ 0.0f, 0.0f, (float)depalWidth, (float)framebuffer->renderHeight, 0.0f, 1.0f };
+			draw_->SetViewport(viewport);
 
-		draw_->BindFramebufferAsTexture(framebuffer->fbo, 0, depth ? Draw::Aspect::DEPTH_BIT : Draw::Aspect::COLOR_BIT, Draw::ALL_LAYERS);
-		if (clutRenderAddress_ == 0xFFFFFFFF) {
-			draw_->BindTexture(1, clutTexture.texture);
-		} else {
-			draw_->BindFramebufferAsTexture(dynamicClutFbo_, 1, Draw::Aspect::COLOR_BIT, 0);
+			draw_->BindFramebufferAsTexture(framebuffer->fbo, 0, depth ? Draw::Aspect::DEPTH_BIT : Draw::Aspect::COLOR_BIT, Draw::ALL_LAYERS);
+			if (clutRenderAddress_ == 0xFFFFFFFF) {
+				draw_->BindTexture(1, clutTexture.texture);
+			} else {
+				draw_->BindFramebufferAsTexture(dynamicClutFbo_, 1, Draw::Aspect::COLOR_BIT, 0);
+			}
+			Draw::SamplerState *nearest = textureShaderCache_.GetSampler(false);
+			Draw::SamplerState *clutSampler = textureShaderCache_.GetSampler(smoothedDepal);
+			draw_->BindSamplerStates(0, 1, &nearest);
+			draw_->BindSamplerStates(1, 1, &clutSampler);
+
+			draw2D_->Blit(textureShader, u1, v1, u2, v2, u1 * halves, v1, u2 * halves, v2, framebuffer->renderWidth, framebuffer->renderHeight, depalWidth, framebuffer->renderHeight, false, framebuffer->renderScaleFactor);
+
+			gpuStats.perFrame.numDepal++;
+			draw_->BindTexture(0, nullptr);
+			framebufferManager_->RebindFramebuffer("ApplyTextureFramebuffer");
 		}
-		Draw::SamplerState *nearest = textureShaderCache_.GetSampler(false);
-		Draw::SamplerState *clutSampler = textureShaderCache_.GetSampler(smoothedDepal);
-		draw_->BindSamplerStates(0, 1, &nearest);
-		draw_->BindSamplerStates(1, 1, &clutSampler);
-
-		draw2D_->Blit(textureShader, u1, v1, u2, v2, u1 * halves, v1, u2 * halves, v2, framebuffer->renderWidth, framebuffer->renderHeight, depalWidth, framebuffer->renderHeight, false, framebuffer->renderScaleFactor);
-
-		gpuStats.perFrame.numDepal++;
 
 		gstate_c.curTextureWidth = clut8From16 ? texWidth * 2 : texWidth;
 		gstate_c.Dirty(DIRTY_UVSCALEOFFSET);
-
-		draw_->BindTexture(0, nullptr);
-		framebufferManager_->RebindFramebuffer("ApplyTextureFramebuffer");
 
 		draw_->BindFramebufferAsTexture(depalFBO, 0, Draw::Aspect::COLOR_BIT, Draw::ALL_LAYERS);
 		BoundFramebufferTexture();
@@ -2825,6 +2951,7 @@ void TextureCacheCommon::ApplyTextureDepalFramebufferCLUT(const TexCacheEntry *c
 }
 
 void TextureCacheCommon::DeviceLost() {
+	ClearDepalPasses();
 	textureShaderCache_.DeviceLost();
 	clutTextureCache_.DeviceLost();
 	Clear(false);
@@ -2837,6 +2964,7 @@ void TextureCacheCommon::DeviceRestore(Draw::DrawContext *draw) {
 }
 
 void TextureCacheCommon::Clear(bool delete_them) {
+	ClearDepalPasses();
 	textureShaderCache_.Clear();
 	for (TexCache::const_iterator iter = cache_.Map().begin(); iter != cache_.Map().end(); ++iter) {
 		ReleaseTexture(iter->second.get(), delete_them);
@@ -3090,8 +3218,8 @@ bool TextureCacheCommon::PrepareBuildTexture(BuildTexturePlan &plan, TexCacheEnt
 	plan.w = gstate.getTextureWidth(0);
 	plan.h = gstate.getTextureHeight(0);
 
-	// TODO: We should move the PPGE texture entirely out from the PSP's memory space, so we don't save it in every save state.
-	const bool isPPGETexture = entry->addr >= PSP_GetKernelMemoryBase() && entry->addr < PSP_GetKernelMemoryEnd();
+	// The PPGe atlas is our own data and may change, so it must not be scaled, dumped or replaced.
+	const bool isPPGETexture = IsPPGEAtlasFakeAddress(entry->addr, nullptr);
 
 	// Don't scale the PPGe texture.
 	if (isPPGETexture) {

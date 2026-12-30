@@ -34,13 +34,15 @@
 #include "Core/HLE/sceKernelMemory.h"
 #include "Core/HLE/sceKernelModule.h"
 
+BlockAllocator *g_elfAllocatorOverride = nullptr;
+
 const char *ElfReader::GetSectionName(int section) const {
 	if (sections[section].sh_type == SHT_NULL)
 		return nullptr;
 
 	int stringsOffset = GetSectionDataOffset(header->e_shstrndx);
 	int nameOffset = sections[section].sh_name;
-	if (nameOffset < 0 || (size_t)nameOffset + stringsOffset >= size_) {
+	if (nameOffset < 0 || (u64)nameOffset + (u32)stringsOffset >= size_) {
 		ERROR_LOG(Log::Loader, "ELF: Bad name offset %d + %d in section %d (max = %d)", nameOffset, stringsOffset, section, (int)size_);
 		return nullptr;
 	}
@@ -121,6 +123,11 @@ bool ElfReader::LoadRelocations(const Elf32_Rel *rels, int numRelocs) {
 			u32 addr = rels[r].r_offset;
 
 			int type = info & 0xf;
+			// R_MIPS_NONE changes nothing, so its address doesn't matter. Ultraman Fighting
+			// Evolution 0 has many at misaligned addresses.
+			if (type == R_MIPS_NONE) {
+				continue;
+			}
 
 			// Often: 0 = code, 1 = data.
 			int readwrite = (info >> 8) & 0xff;
@@ -168,7 +175,7 @@ bool ElfReader::LoadRelocations(const Elf32_Rel *rels, int numRelocs) {
 			int relative = (info >> 16) & 0xff;
 
 			// Already logged by the pass above.
-			if (!SegmentIsLoaded(readwrite)) {
+			if (type == R_MIPS_NONE || !SegmentIsLoaded(readwrite)) {
 				continue;
 			}
 
@@ -324,7 +331,7 @@ void ElfReader::LoadRelocations2(int rel_seg)
 		return;
 	}
 	// GetSegmentPtr only vouches for where the segment starts - p_filesz comes from the file too.
-	if ((size_t)ph->p_offset + ph->p_filesz > size_) {
+	if ((u64)ph->p_offset + ph->p_filesz > size_) {
 		ERROR_LOG_REPORT(Log::Loader, "Rel2 segment extends past the end of the file");
 		return;
 	}
@@ -623,11 +630,11 @@ int ElfReader::LoadInto(u32 loadAddress, bool fromTop) {
 	for (int i = 0; i < GetNumSections(); i++) {
 		const Elf32_Shdr *s = &sections[i];
 		const char *name = GetSectionName(i);
-		if (name && !strcmp(name, ".rodata.sceModuleInfo") && s->sh_offset + sizeof(PspModuleInfo) <= size_) {
+		if (name && !strcmp(name, ".rodata.sceModuleInfo") && (u64)s->sh_offset + sizeof(PspModuleInfo) <= size_) {
 			modInfo = (const PspModuleInfo *)GetPtr(s->sh_offset);
 		}
 	}
-	if (!modInfo && GetNumSegments() >= 1 && (segments[0].p_paddr & 0x7FFFFFFF) + sizeof(PspModuleInfo) <= size_) {
+	if (!modInfo && GetNumSegments() >= 1 && (u64)(segments[0].p_paddr & 0x7FFFFFFF) + sizeof(PspModuleInfo) <= size_) {
 		modInfo = (const PspModuleInfo *)GetPtr(segments[0].p_paddr & 0x7FFFFFFF);
 	}
 
@@ -682,7 +689,7 @@ int ElfReader::LoadInto(u32 loadAddress, bool fromTop) {
 
 	// If a load address is specified that's in regular RAM, override kernel module status
 	bool inUser = totalStart >= PSP_GetUserMemoryBase();
-	BlockAllocator &memblock = (kernelModule && !inUser) ? kernelMemory : userMemory;
+	BlockAllocator &memblock = g_elfAllocatorOverride ? *g_elfAllocatorOverride : ((kernelModule && !inUser) ? kernelMemory : userMemory);
 
 	if (!bRelocate)
 	{
@@ -983,7 +990,7 @@ bool ElfReader::LoadSymbols()
 		u32 symtabOffset = GetSectionDataOffset(sec);
 
 		int numSymbols = sections[sec].sh_size / sizeof(Elf32_Sym);
-		if (!stringBase || !symtab || (size_t)symtabOffset + sections[sec].sh_size > size_) {
+		if (!stringBase || !symtab || (u64)symtabOffset + sections[sec].sh_size > size_) {
 			ERROR_LOG(Log::Loader, "Symbols truncated - ignoring");
 			return false;
 		}
@@ -1003,7 +1010,7 @@ bool ElfReader::LoadSymbols()
 			int type = symtab[sym].st_info & 0xF;
 			int sectionIndex = symtab[sym].st_shndx;
 			int value = symtab[sym].st_value;
-			const size_t nameOffset = (size_t)stringOffset + symtab[sym].st_name;
+			const u64 nameOffset = (u64)stringOffset + symtab[sym].st_name;
 			if (nameOffset >= size_)
 				continue;
 			const char *name = stringBase + symtab[sym].st_name;
@@ -1066,7 +1073,7 @@ static bool CompanionElfMatchesModule(const std::string &data, u32 moduleSize, c
 	*why = "no section headers";
 	if (!header->e_shoff || header->e_shentsize < sizeof(Elf32_Shdr))
 		return false;
-	if ((size_t)header->e_shoff + (size_t)header->e_shnum * header->e_shentsize > data.size())
+	if ((u64)header->e_shoff + (u64)header->e_shnum * header->e_shentsize > data.size())
 		return false;
 
 	// Identity check. The companion links at base 0 and covers the same image the module was
@@ -1109,9 +1116,9 @@ static int LoadSymbolsFromCompanion(const std::string &data, u32 moduleBase, u32
 	if (symtab->sh_link >= header->e_shnum || symtab->sh_entsize < sizeof(Elf32_Sym))
 		return 0;
 	const Elf32_Shdr *strtab = section(symtab->sh_link);
-	if ((size_t)symtab->sh_offset + symtab->sh_size > data.size())
+	if ((u64)symtab->sh_offset + symtab->sh_size > data.size())
 		return 0;
-	if ((size_t)strtab->sh_offset + strtab->sh_size > data.size())
+	if ((u64)strtab->sh_offset + strtab->sh_size > data.size())
 		return 0;
 
 	const char *strings = data.data() + strtab->sh_offset;

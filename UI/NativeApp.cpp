@@ -155,6 +155,7 @@
 #include "UI/MiscScreens.h"
 #include "UI/MemStickScreen.h"
 #include "UI/StorageTestScreen.h"
+#include "UI/Store.h"
 #include "UI/OnScreenDisplay.h"
 #include "UI/SettingsPage.h"
 #include "UI/RemoteISOScreen.h"
@@ -536,6 +537,23 @@ void PostLoadConfig() {
 #if !PPSSPP_PLATFORM(WINDOWS) || PPSSPP_PLATFORM(UWP)
 	CreateSysDirectories();
 #endif
+}
+
+void ReloadConfigInPlace() {
+	// The graphics context was created for the backend that's running, and switching needs a restart. Keep
+	// g_Config pointing at it, or anything checking the config (like screenshots' flip) gets it wrong.
+	const int gpuBackend = g_Config.iGPUBackend;
+	// The folders aren't in the ini. Keep them as they are, even if the command line set others at startup:
+	// this can be a switch to a memory stick the user just picked.
+	const Path memStickDirectory = g_Config.memStickDirectory;
+	const Path nandRootDirectory = g_Config.nandRootDirectory;
+	g_Config.Load(g_cmdLineOptions.configFilename.c_str(), g_cmdLineOptions.controlsConfigFilename.c_str());
+	PostLoadConfig();
+	// The load reset what the command line set.
+	g_cmdLineOptions.ApplyToConfig();
+	g_Config.iGPUBackend = gpuBackend;
+	g_Config.memStickDirectory = memStickDirectory;
+	g_Config.nandRootDirectory = nandRootDirectory;
 }
 
 static void CheckFailedGPUBackends() {
@@ -922,7 +940,10 @@ void NativeInit(int argc, const char *argv[], const CommandLineOptions &cmdLineO
 	// Enable basic logging for any kind of mobile device, since LogManager doesn't.
 	// The MOBILE_DEVICE/_DEBUG condition matches LogManager.cpp.
 	// TODO: Why not use stdio?
-	g_logManager.EnableOutput(LogOutput::Printf);
+	// Not on top of Stdio (the SDL build turns that on): both write each line to stderr.
+	if (!(g_logManager.GetOutputsEnabled() & LogOutput::Stdio)) {
+		g_logManager.EnableOutput(LogOutput::Printf);
+	}
 #endif
 
 	if (System_GetPropertyBool(SYSPROP_SUPPORTS_PERMISSIONS)) {
@@ -934,6 +955,10 @@ void NativeInit(int argc, const char *argv[], const CommandLineOptions &cmdLineO
 	g_BackgroundAudio.SFX().Init();
 
 	UI::SetDisabledActivationCallback(&ShowWhyViewDisabled);
+
+	g_emuScreenAutomation.loadNewestState = cmdLineOptions.loadNewestState.value_or(false);
+	g_emuScreenAutomation.noRecent = cmdLineOptions.noRecent.value_or(false);
+	g_emuScreenAutomation.pauseScreenAfter = cmdLineOptions.pauseScreenAfter.value_or(-1.0);
 
 	if (!boot_filename.empty() && cmdLineOptions.stateToLoad.has_value()) {
 		SaveState::Load(Path(cmdLineOptions.stateToLoad.value()), -1, &ShowMessageAfterSaveStateAction);
@@ -979,7 +1004,12 @@ void NativeInit(int argc, const char *argv[], const CommandLineOptions &cmdLineO
 			g_screenManager->switchScreen(new MainScreen());
 			g_screenManager->push(new ColorTestScreen());
 		} else if (equals(cmdLineOptions.startScreen.value(), "gamesettings")) {
-			g_screenManager->switchScreen(new LogoScreen(AfterLogoScreen::TO_GAME_SETTINGS));
+			if (skipLogo && boot_filename.empty()) {
+				g_screenManager->switchScreen(new MainScreen());
+				g_screenManager->push(new GameSettingsScreen(Path()));
+			} else {
+				g_screenManager->switchScreen(new LogoScreen(AfterLogoScreen::TO_GAME_SETTINGS));
+			}
 		} else if (equals(cmdLineOptions.startScreen.value(), "developertools")) {
 			g_screenManager->switchScreen(new MainScreen());
 			GameSettingsScreen *settings = new GameSettingsScreen(Path());
@@ -1007,6 +1037,9 @@ void NativeInit(int argc, const char *argv[], const CommandLineOptions &cmdLineO
 		} else if (equals(cmdLineOptions.startScreen.value(), "visualmapping")) {
 			g_screenManager->switchScreen(new MainScreen());
 			g_screenManager->push(new VisualMappingScreen(Path()));
+		} else if (equals(cmdLineOptions.startScreen.value(), "store")) {
+			g_screenManager->switchScreen(new MainScreen());
+			g_screenManager->push(new StoreScreen());
 		} else {
 			WARN_LOG(Log::System, "Unknown start screen '%s'", cmdLineOptions.startScreen.value().c_str());
 			g_screenManager->switchScreen(new LogoScreen(AfterLogoScreen::DEFAULT));
@@ -1028,7 +1061,7 @@ void NativeInit(int argc, const char *argv[], const CommandLineOptions &cmdLineO
 		}
 	} else if (skipLogo && !boot_filename.empty()) {
 		INFO_LOG(Log::System, "Launching EmuScreen with boot filename '%s'", boot_filename.c_str());
-		g_screenManager->switchScreen(new EmuScreen(boot_filename, boot_mountIso));
+		g_screenManager->switchScreen(new EmuScreen(boot_filename, boot_mountIso, g_cmdLineOptions.UmdAutoboot()));
 	} else if (!skipLogo) {
 		g_screenManager->switchScreen(new LogoScreen(AfterLogoScreen::DEFAULT));
 	} else {
@@ -1324,6 +1357,27 @@ void NativeFrame(GraphicsContext *graphicsContext) {
 	}
 
 	double startTime = time_now_d();
+
+	// --screenshot-save: one screenshot of the window's contents, then exit.
+	// With a game, the delay counts from when it's ready instead of from the first frame.
+	if (g_cmdLineOptions.screenshotFilenameSave.has_value()) {
+		static double firstFrameTime = 0.0;
+		static const bool waitForGame = !boot_filename.empty();
+		if (firstFrameTime == 0.0) {
+			firstFrameTime = startTime;
+		}
+		const double clockStart = waitForGame ? g_emuScreenAutomation.screenshotClockStart : firstFrameTime;
+		if (clockStart != 0.0 && startTime - clockStart >= g_cmdLineOptions.screenshotDelay.value_or(0.5)) {
+			const Path path(g_cmdLineOptions.screenshotFilenameSave.value());
+			g_cmdLineOptions.screenshotFilenameSave.reset();
+			ScheduleScreenshot(path, ScreenshotFormat::PNG, ScreenshotType::Output, -1, [path](ScreenshotResult result) {
+				if (result != ScreenshotResult::Success) {
+					ERROR_LOG(Log::System, "Failed to save screenshot to '%s'", path.c_str());
+				}
+				System_ExitApp();
+			});
+		}
+	}
 
 	ProcessWheelRelease(NKCODE_EXT_MOUSEWHEEL_UP, startTime, false);
 	ProcessWheelRelease(NKCODE_EXT_MOUSEWHEEL_DOWN, startTime, false);
@@ -1635,16 +1689,8 @@ bool HandleGlobalMessage(UIMessage message, const std::string &value) {
 		CreateSysDirectories();
 		// We must have failed to load the config before, so load it now to avoid overwriting the old config
 		// with a freshly generated one.
-		// NOTE: If graphics backend isn't what's in the config (due to error fallback, or not matching the default
-		// and then getting permission), it will get out of sync. So we save and restore g_Config.iGPUBackend.
-		// Ideally we should simply reinitialize graphics to the mode from the config, but there are potential issues.
-		int gpuBackend = g_Config.iGPUBackend;
 		INFO_LOG(Log::IO, "Reloading config after storage permission grant.");
-		g_Config.Reload();
-		PostLoadConfig();
-		// The reload reset what the command line set.
-		g_cmdLineOptions.ApplyToConfig();
-		g_Config.iGPUBackend = gpuBackend;
+		ReloadConfigInPlace();
 		return true;
 	} else if (message == UIMessage::APP_RESUMED || message == UIMessage::GOT_FOCUS) {
 		// Assume that the user may have modified things.
@@ -1656,6 +1702,11 @@ bool HandleGlobalMessage(UIMessage message, const std::string &value) {
 	} else if (message == UIMessage::SOFT_KEYBOARD_HIDDEN) {
 		if (imDebugger_) {
 			imDebugger_->OnSoftKeyboardHidden();
+		}
+		return true;
+	} else if (message == UIMessage::GAME_FILE_CHANGED) {
+		if (g_gameInfoCache) {
+			g_gameInfoCache->Forget(Path(value));
 		}
 		return true;
 	} else {
@@ -1731,7 +1782,7 @@ bool NativeKey(const KeyInput &key) {
 	System_Notify(SystemNotification::ACTIVITY);
 
 	// VR actions
-	if ((IsVREnabled() || g_Config.bForceVR) && !UpdateVRKeys(key)) {
+	if (IsVREnabled() && !UpdateVRKeys(key)) {
 		return false;
 	}
 
@@ -1937,7 +1988,7 @@ bool NativeKey(const KeyInput &key) {
 
 void NativeAxis(const AxisInput *axes, size_t count) {
 	// VR actions
-	if ((IsVREnabled() || g_Config.bForceVR) && !UpdateVRAxis(axes, count)) {
+	if (IsVREnabled() && !UpdateVRAxis(axes, count)) {
 		return;
 	}
 
@@ -2237,6 +2288,17 @@ void Native_RemoveOutput(int id) {
 	request.type = OutputRequest::Type::REMOVE;
 	request.id = id;
 	std::lock_guard<std::mutex> guard(g_outputRequestLock);
+	// If the output hasn't been added yet (the graphics were down since), drop its requests instead. The caller
+	// releases the window once this returns, so a queued ADD would create a swapchain on a released window.
+	const bool addPending = std::any_of(g_outputRequests.begin(), g_outputRequests.end(), [id](const OutputRequest &r) {
+		return r.id == id && r.type == OutputRequest::Type::ADD;
+	});
+	if (addPending) {
+		g_outputRequests.erase(std::remove_if(g_outputRequests.begin(), g_outputRequests.end(), [id](const OutputRequest &r) {
+			return r.id == id;
+		}), g_outputRequests.end());
+		return;
+	}
 	g_outputRequests.push_back(request);
 	g_outputRequestsQueued++;
 }

@@ -43,20 +43,30 @@ public:
 		notificationLevel_ = noticeLevel;
 		notificationString_ = str;
 	}
-	virtual UI::Margins RootMargins() const override { return UI::Margins(12, 24); }
+	// The vertical margin leaves room to tap outside a full-height popup to close it, see touch().
+	virtual UI::Margins RootMargins() const override { return UI::Margins(12, 48); }
 
 protected:
 	virtual bool FillVertical() const { return false; }
 	virtual UI::Size PopupWidth() const { return 550; }
 	virtual bool ShowButtons() const { return true; }
 	virtual bool CanComplete(DialogResult result) { return true; }
+	// Whether Enter presses the default button wherever focus is. If not, Enter only clicks the focused view.
+	virtual bool EnterTriggersDefault() const { return true; }
 	virtual void OnCompleted(DialogResult result) {}
 	std::string_view Title() { return title_; }
+	// Sets where the box goes in layoutBounds. Runs every frame, so the box follows when the window
+	// is resized: only the anchor params change, not the views.
+	virtual void PositionBox(UI::AnchorLayoutParams *params, const Bounds &layoutBounds);
 
 	void update() override;
+	ScreenRenderFlags render(ScreenRenderMode mode) override;
 
 private:
+	void UpdateBoxLayout();
+
 	UI::LinearLayout *box_ = nullptr;
+	UI::AnchorLayoutParams *boxParams_ = nullptr;
 	UI::Choice *defaultButton_ = nullptr;
 	ImageID button1Image_;
 	ImageID button2Image_;
@@ -148,10 +158,14 @@ private:
 	std::function<void(bool)> callback_;
 };
 
+// Asks before running an action that can't be undone, with a generic question. The action's
+// (translated) name is the title and the confirm button, so no string per action is needed.
+void ConfirmAction(ScreenManager *screenManager, std::string_view actionName, std::function<void()> onConfirm);
+
 class SliderPopupScreen : public PopupScreen {
 public:
 	SliderPopupScreen(int *value, int minValue, int maxValue, int defaultValue, std::string_view title, int step, std::string_view units, bool liveUpdate)
-		: PopupScreen(title, T(I18NCat::DIALOG, "OK"), T(I18NCat::DIALOG, "Cancel")), units_(units), value_(value), minValue_(minValue), maxValue_(maxValue), defaultValue_(defaultValue), step_(step), liveUpdate_(liveUpdate) {}
+		: PopupScreen(title, T(I18NCat::DIALOG, "OK"), T(I18NCat::DIALOG, "Cancel")), units_(units), value_(value), originalValue_(*value), minValue_(minValue), maxValue_(maxValue), defaultValue_(defaultValue), step_(step), liveUpdate_(liveUpdate) {}
 	void CreatePopupContents(ViewGroup *parent) override;
 
 	void SetNegativeDisable(const std::string &str) {
@@ -167,6 +181,9 @@ public:
 
 	Event OnChange;
 
+protected:
+	bool EnterTriggersDefault() const override { return false; }
+
 private:
 	void OnDecrease(EventParams &params);
 	void OnIncrease(EventParams &params);
@@ -179,6 +196,8 @@ private:
 	std::string units_;
 	std::string negativeLabel_;
 	int *value_;
+	// Live update writes the value while the popup is open, so Cancel has to put this back.
+	int originalValue_;
 	int sliderValue_ = 0;
 	int minValue_;
 	int maxValue_;
@@ -200,6 +219,9 @@ public:
 	const char *tag() const override { return "SliderFloatPopup"; }
 
 	Event OnChange;
+
+protected:
+	bool EnterTriggersDefault() const override { return false; }
 
 private:
 	void OnIncrease(EventParams &params);
@@ -271,8 +293,11 @@ protected:
 	UI::Size PopupWidth() const override {
 		return 350;
 	}
+	// Places the menu under its source view, which the screen below keeps (and lays out) while we're open.
+	void PositionBox(UI::AnchorLayoutParams *params, const Bounds &layoutBounds) override;
 	UI::View *sourceView_;
-	void AlignPopup(UI::View *parent);
+	// Returns the view to add the menu items to, inside a scroll view in case they don't fit on screen.
+	UI::ViewGroup *AddScrollingContents(UI::ViewGroup *parent);
 };
 
 // Once a selection has been made,

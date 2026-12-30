@@ -195,8 +195,9 @@ void DrawEngineCommon::DispatchSubmitImm(GEPrimitiveType prim, TransformedVertex
 //   - Only requires six plane evaluations then.
 bool DrawEngineCommon::TestBoundingBox(const void *vdata, const void *inds, int vertexCount, const VertexDecoder *dec, u32 vertType) {
 	// The scratch buffer is sized for 1024 vertices. Although this may lead to drawing that shouldn't happen,
-	// the viewport is more complex on VR. Let's always say objects are within bounds.
-	if (vertexCount > 1024 || gstate_c.Use(GPU_USE_VIRTUAL_REALITY)) {
+	// the viewport is more complex on VR, and the 3D camera hacks show what the game thinks is off screen.
+	// Let's always say objects are within bounds.
+	if (vertexCount > 1024 || gstate_c.Use(GPU_USE_VIRTUAL_REALITY) || gstate_c.cameraChanged) {
 		return true;
 	}
 
@@ -432,7 +433,7 @@ static inline Vec4F32 DivideExact(Vec4F32 a, Vec4F32 b) {
 static bool CpuCanClipAll() {
 	const GETexMapMode uvGen = gstate.getUVGenMode();
 	const bool normalTexGen = uvGen == GE_TEXMAP_ENVIRONMENT_MAP || (uvGen == GE_TEXMAP_TEXTURE_MATRIX && gstate.getUVProjMode() == GE_PROJMAP_NORMALIZED_NORMAL);
-	return gstate.getShadeMode() != GE_SHADE_FLAT && !(gstate.isTextureMapEnabled() && normalTexGen);
+	return !(gstate.isTextureMapEnabled() && normalTexGen);
 }
 
 // This optionally culls collections of points against the six planes, and always computes the min and max of Z and W.
@@ -574,29 +575,8 @@ static void TestBoundingBoxScalar(const float *m, const void *vdata, const void 
 
 #endif
 
-template<u32 posFmt, u32 idxFmt>
-static bool TestBoundingBoxFast(const float *cullMatrix, const void *vdata, const void *idata, int vertexCount, const VertexDecoder *dec, bool cpuCullSupported, ClipInfoFlags *clipInfoFlags) {
-#if PPSSPP_PLATFORM(WIIU) || defined(BBOX_SCALAR_TEST)
-	BoundingBoxScalarResult r;
-	TestBoundingBoxScalar<posFmt, idxFmt>(cullMatrix, vdata, idata, vertexCount, dec, &r);
-	const bool anyInsideLeft = r.insideLeft, anyInsideRight = r.insideRight, anyInsideTop = r.insideTop;
-	const bool anyInsideBottom = r.insideBottom, anyInsideNear = r.insideNear, anyInsideFar = r.insideFar;
-	const bool anyOutsideZBits = r.anyOutsideZ, anyBehindNearBits = r.anyBehindNear;
-	const bool depthClip = gstate.isDepthClipEnabled();
-	float minProjZ = r.minProjZ;
-	float maxProjZ = r.maxProjZ;
-#else
-	// Four vertices at a time, one per lane. Past the end, the last vertex fills the lanes, which changes nothing.
-	// The matrix stays in four registers, multiplied by lane. Splatted, it took sixteen, and was reloaded from the
-	// stack every iteration.
-	const Vec4F32 col0 = Vec4F32::Load(cullMatrix);
-	const Vec4F32 col1 = Vec4F32::Load(cullMatrix + 4);
-	const Vec4F32 col2 = Vec4F32::Load(cullMatrix + 8);
-	const Vec4F32 tx = Vec4F32::Splat(cullMatrix[12]);
-	const Vec4F32 ty = Vec4F32::Splat(cullMatrix[13]);
-	const Vec4F32 tz = Vec4F32::Splat(cullMatrix[14]);
-	const Vec4F32 tw = Vec4F32::Splat(cullMatrix[15]);
-
+// The accumulators of a bounding box scan, one vertex per lane.
+struct BoundingBoxState {
 	// For each side of the clipping cube, whether any vertex is inside it, and whether any is outside the Z sides.
 	Vec4S32 insideLeft = Vec4S32::Zero();
 	Vec4S32 insideRight = Vec4S32::Zero();
@@ -606,74 +586,149 @@ static bool TestBoundingBoxFast(const float *cullMatrix, const void *vdata, cons
 	Vec4S32 insideFar = Vec4S32::Zero();
 	Vec4S32 anyOutsideZ = Vec4S32::Zero();
 	Vec4S32 anyBehindNear = Vec4S32::Zero();
-
-	const int stride = dec->VertexSize();
-	const s8 *srcdata = (const s8 *)vdata + dec->posoff;
-	const int last = vertexCount - 1;
-
-	const Vec4F32 vpZScale = Vec4F32::Splat(gstate.getViewportZScale());
-	const Vec4F32 zero = Vec4F32::Zero();
 	Vec4F32 minZ = Vec4F32::Splat(FLT_MAX);
 	Vec4F32 maxZ = Vec4F32::Splat(-FLT_MAX);
+};
+
+// The matrix stays in four registers, multiplied by lane. Splatted, it took sixteen, and was reloaded from the
+// stack every iteration.
+struct BoundingBoxConsts {
+	Vec4F32 col0;
+	Vec4F32 col1;
+	Vec4F32 col2;
+	Vec4F32 tx;
+	Vec4F32 ty;
+	Vec4F32 tz;
+	Vec4F32 tw;
+	Vec4F32 vpZScale;
+};
+
+// Four vertices. depthClip is a template parameter so that it costs nothing in the loop: as a variable, the
+// compiler rebuilt a lane mask from it for every four.
+template<u32 posFmt, bool depthClip>
+static __forceinline void BoundingBoxStep(BoundingBoxState &s, const BoundingBoxConsts &c, const s8 *p0, const s8 *p1, const s8 *p2, const s8 *p3) {
+	Vec4F32 objX = BoundingBoxPos<posFmt>(p0);
+	Vec4F32 objY = BoundingBoxPos<posFmt>(p1);
+	Vec4F32 objZ = BoundingBoxPos<posFmt>(p2);
+	Vec4F32 unused = BoundingBoxPos<posFmt>(p3);
+	Vec4F32::Transpose(objX, objY, objZ, unused);
+
+	// The same operations in the same order as AsVec3ByMatrix44(), so the same rounding.
+	const Vec4F32 x = (objX.MulLane<0>(c.col0) + objY.MulLane<0>(c.col1)) + (objZ.MulLane<0>(c.col2) + c.tx);
+	const Vec4F32 y = (objX.MulLane<1>(c.col0) + objY.MulLane<1>(c.col1)) + (objZ.MulLane<1>(c.col2) + c.ty);
+	const Vec4F32 z = (objX.MulLane<2>(c.col0) + objY.MulLane<2>(c.col1)) + (objZ.MulLane<2>(c.col2) + c.tz);
+	const Vec4F32 w = (objX.MulLane<3>(c.col0) + objY.MulLane<3>(c.col1)) + (objZ.MulLane<3>(c.col2) + c.tw);
+
+	const Vec4F32 zero = Vec4F32::Zero();
+	s.insideLeft |= (x + w).CompareGe(zero);
+	s.insideRight |= (w - x).CompareGe(zero);
+	s.insideTop |= (y + w).CompareGe(zero);
+	s.insideBottom |= (w - y).CompareGe(zero);
+	// We need to add the same culling epsilons as when setting up the cull distances in the vertex shader,
+	// so we don't over-cull here. We could also cull looser, but I can't figure out how to do so accurately.
+	const Vec4F32 deltaZ = w.RecipApprox() * 0.0000304f;
+	const Vec4F32 nearDist = (z + w) + deltaZ;
+	const Vec4F32 farDist = (w - z) + deltaZ;
+	s.insideNear |= nearDist.CompareGe(zero);
+	s.insideFar |= farDist.CompareGe(zero);
+	s.anyOutsideZ |= nearDist.CompareLt(zero) | farDist.CompareLt(zero);
+	const Vec4S32 behindNear = (z + w).CompareLt(zero);
+	s.anyBehindNear |= behindNear;
+
+	// NaN compares false, so it's never picked.
+	const Vec4F32 projZ = DivideExact(c.vpZScale * z, w);
 	// With depth clipping, what's behind the near plane is clipped away before it's drawn, so its screen Z (which
-	// behind the eye is meaningless) doesn't count, and the near plane's does instead, below. Counting it made every
-	// draw crossing the near plane take the fragment shader depth clamp, whose depth doesn't match the other draws'
-	// (Monster Hunter 3rd HD's ground on PowerVR GLES).
+	// behind the eye is meaningless) doesn't count, and the near plane's does instead (see TestBoundingBoxFast).
+	// Counting it made every draw crossing the near plane take the fragment shader depth clamp, whose depth
+	// doesn't match the other draws' (Monster Hunter 3rd HD's ground on PowerVR GLES).
+	if (depthClip) {
+		s.minZ = Select(projZ.CompareLt(s.minZ).AndNot(behindNear), projZ, s.minZ);
+		s.maxZ = Select(projZ.CompareGt(s.maxZ).AndNot(behindNear), projZ, s.maxZ);
+	} else {
+		s.minZ = Select(projZ.CompareLt(s.minZ), projZ, s.minZ);
+		s.maxZ = Select(projZ.CompareGt(s.maxZ), projZ, s.maxZ);
+	}
+}
+
+// Four vertices at a time, one per lane: the whole fours, then the rest as one more, with the last vertex filling
+// its lanes, which changes nothing. Clamping to the last vertex in every iteration instead cost more instructions
+// than the transform.
+template<u32 posFmt, u32 idxFmt, bool depthClip>
+static void ScanBoundingBox(BoundingBoxState &result, const float *cullMatrix, const s8 *srcdata, const void *idata, int stride, int vertexCount) {
+	BoundingBoxConsts c;
+	c.col0 = Vec4F32::Load(cullMatrix);
+	c.col1 = Vec4F32::Load(cullMatrix + 4);
+	c.col2 = Vec4F32::Load(cullMatrix + 8);
+	c.tx = Vec4F32::Splat(cullMatrix[12]);
+	c.ty = Vec4F32::Splat(cullMatrix[13]);
+	c.tz = Vec4F32::Splat(cullMatrix[14]);
+	c.tw = Vec4F32::Splat(cullMatrix[15]);
+	c.vpZScale = Vec4F32::Splat(gstate.getViewportZScale());
+
+	// A local, so that it stays in registers.
+	BoundingBoxState s;
+	int i = 0;
+	for (; i + 4 <= vertexCount; i += 4) {
+		BoundingBoxStep<posFmt, depthClip>(s, c,
+			BoundingBoxVertex<idxFmt>(srcdata, idata, stride, i), BoundingBoxVertex<idxFmt>(srcdata, idata, stride, i + 1),
+			BoundingBoxVertex<idxFmt>(srcdata, idata, stride, i + 2), BoundingBoxVertex<idxFmt>(srcdata, idata, stride, i + 3));
+	}
+	if (i < vertexCount) {
+		const int last = vertexCount - 1;
+		BoundingBoxStep<posFmt, depthClip>(s, c,
+			BoundingBoxVertex<idxFmt>(srcdata, idata, stride, i), BoundingBoxVertex<idxFmt>(srcdata, idata, stride, std::min(i + 1, last)),
+			BoundingBoxVertex<idxFmt>(srcdata, idata, stride, std::min(i + 2, last)), BoundingBoxVertex<idxFmt>(srcdata, idata, stride, last));
+	}
+	result = s;
+}
+
+template<u32 posFmt, u32 idxFmt>
+static bool TestBoundingBoxFast(const float *cullMatrix, const void *vdata, const void *idata, int vertexCount, const VertexDecoder *dec, bool cpuCullSupported, ClipInfoFlags *clipInfoFlags, bool *behindNear) {
+	const int stride = dec->VertexSize();
+	const s8 *srcdata = (const s8 *)vdata + dec->posoff;
 	const bool depthClip = gstate.isDepthClipEnabled();
 
-	for (int i = 0; i < vertexCount; i += 4) {
-		Vec4F32 objX = BoundingBoxPos<posFmt>(BoundingBoxVertex<idxFmt>(srcdata, idata, stride, i));
-		Vec4F32 objY = BoundingBoxPos<posFmt>(BoundingBoxVertex<idxFmt>(srcdata, idata, stride, std::min(i + 1, last)));
-		Vec4F32 objZ = BoundingBoxPos<posFmt>(BoundingBoxVertex<idxFmt>(srcdata, idata, stride, std::min(i + 2, last)));
-		Vec4F32 unused = BoundingBoxPos<posFmt>(BoundingBoxVertex<idxFmt>(srcdata, idata, stride, std::min(i + 3, last)));
-		Vec4F32::Transpose(objX, objY, objZ, unused);
-
-		// The same operations in the same order as AsVec3ByMatrix44(), so the same rounding.
-		const Vec4F32 x = (objX.MulLane<0>(col0) + objY.MulLane<0>(col1)) + (objZ.MulLane<0>(col2) + tx);
-		const Vec4F32 y = (objX.MulLane<1>(col0) + objY.MulLane<1>(col1)) + (objZ.MulLane<1>(col2) + ty);
-		const Vec4F32 z = (objX.MulLane<2>(col0) + objY.MulLane<2>(col1)) + (objZ.MulLane<2>(col2) + tz);
-		const Vec4F32 w = (objX.MulLane<3>(col0) + objY.MulLane<3>(col1)) + (objZ.MulLane<3>(col2) + tw);
-
-		insideLeft |= (x + w).CompareGe(zero);
-		insideRight |= (w - x).CompareGe(zero);
-		insideTop |= (y + w).CompareGe(zero);
-		insideBottom |= (w - y).CompareGe(zero);
-		// We need to add the same culling epsilons as when setting up the cull distances in the vertex shader,
-		// so we don't over-cull here. We could also cull looser, but I can't figure out how to do so accurately.
-		const Vec4F32 deltaZ = w.RecipApprox() * 0.0000304f;
-		const Vec4F32 nearDist = (z + w) + deltaZ;
-		const Vec4F32 farDist = (w - z) + deltaZ;
-		insideNear |= nearDist.CompareGe(zero);
-		insideFar |= farDist.CompareGe(zero);
-		anyOutsideZ |= nearDist.CompareLt(zero) | farDist.CompareLt(zero);
-		const Vec4S32 behindNear = (z + w).CompareLt(zero);
-		anyBehindNear |= behindNear;
-
-		// NaN compares false, so it's never picked.
-		const Vec4F32 projZ = DivideExact(vpZScale * z, w);
-		const Vec4S32 notCounted = depthClip ? behindNear : Vec4S32::Zero();
-		minZ = Select(projZ.CompareLt(minZ).AndNot(notCounted), projZ, minZ);
-		maxZ = Select(projZ.CompareGt(maxZ).AndNot(notCounted), projZ, maxZ);
-	}
-
-	const bool anyInsideLeft = AnyCompareBitsSet(insideLeft), anyInsideRight = AnyCompareBitsSet(insideRight);
-	const bool anyInsideTop = AnyCompareBitsSet(insideTop), anyInsideBottom = AnyCompareBitsSet(insideBottom);
-	const bool anyInsideNear = AnyCompareBitsSet(insideNear), anyInsideFar = AnyCompareBitsSet(insideFar);
-	const bool anyOutsideZBits = AnyCompareBitsSet(anyOutsideZ), anyBehindNearBits = AnyCompareBitsSet(anyBehindNear);
-	float minProjZ = FLT_MAX;
-	float maxProjZ = -FLT_MAX;
-	for (int i = 0; i < 4; i++) {
-		if (minZ[i] < minProjZ)
-			minProjZ = minZ[i];
-		if (maxZ[i] > maxProjZ)
-			maxProjZ = maxZ[i];
-	}
-#endif
-
-	if (!anyInsideLeft || !anyInsideRight || !anyInsideTop || !anyInsideBottom || !anyInsideNear || !anyInsideFar) {
+#if PPSSPP_PLATFORM(WIIU) || defined(BBOX_SCALAR_TEST)
+	BoundingBoxScalarResult r;
+	TestBoundingBoxScalar<posFmt, idxFmt>(cullMatrix, vdata, idata, vertexCount, dec, &r);
+	if (!r.insideLeft || !r.insideRight || !r.insideTop || !r.insideBottom || !r.insideNear || !r.insideFar) {
 		// All vertices were outside one side of the clipping cube. We can skip the draw entirely.
 		return false;
 	}
+	if (behindNear) {
+		*behindNear = r.anyBehindNear;
+	}
+	const bool anyOutsideZBits = r.anyOutsideZ, anyBehindNearBits = r.anyBehindNear;
+	float minProjZ = r.minProjZ;
+	float maxProjZ = r.maxProjZ;
+#else
+	BoundingBoxState s;
+	if (depthClip) {
+		ScanBoundingBox<posFmt, idxFmt, true>(s, cullMatrix, srcdata, idata, stride, vertexCount);
+	} else {
+		ScanBoundingBox<posFmt, idxFmt, false>(s, cullMatrix, srcdata, idata, stride, vertexCount);
+	}
+
+	if (!AnyCompareBitsSet(s.insideLeft) || !AnyCompareBitsSet(s.insideRight) || !AnyCompareBitsSet(s.insideTop) ||
+		!AnyCompareBitsSet(s.insideBottom) || !AnyCompareBitsSet(s.insideNear) || !AnyCompareBitsSet(s.insideFar)) {
+		// All vertices were outside one side of the clipping cube. We can skip the draw entirely.
+		return false;
+	}
+	const bool anyOutsideZBits = AnyCompareBitsSet(s.anyOutsideZ), anyBehindNearBits = AnyCompareBitsSet(s.anyBehindNear);
+	if (behindNear) {
+		*behindNear = anyBehindNearBits;
+	}
+
+	float minProjZ = FLT_MAX;
+	float maxProjZ = -FLT_MAX;
+	for (int i = 0; i < 4; i++) {
+		if (s.minZ[i] < minProjZ)
+			minProjZ = s.minZ[i];
+		if (s.maxZ[i] > maxProjZ)
+			maxProjZ = s.maxZ[i];
+	}
+#endif
+
 
 	const float vpZOffset = gstate.getViewportZCenter();
 	minProjZ += vpZOffset;
@@ -738,17 +793,22 @@ static bool TestBoundingBoxFast(const float *cullMatrix, const void *vdata, cons
 		flags |= ClipInfoFlags::SoftClipCull;
 	}
 
-	if (minProjZ == maxProjZ) {
+	const bool flatZ = minProjZ == maxProjZ;
+	if (flatZ) {
 		// Probably a 2D draw. Send it through software transform!
 		flags |= ClipInfoFlags::FlatZ | ClipInfoFlags::SoftClipCull;
 	}
 
 	if (needFragmentDepthClamp()) {
+		// A clip space Z of exactly 0 stays 0 when interpolated, so a flat draw on the limit isn't clipped, and doesn't
+		// need the fragment shader clamp, which is slow on big draws like skies (a tenth of Burnout Dominator's frame at
+		// 3x on a Mali-G57). Where the near plane is at -W, rounding can still put parts of it outside.
+		const bool flatInside = flatZ && gstate_c.Use(GPU_USE_ZERO_TO_ONE_DEPTH) && minProjZ >= 0 && maxProjZ <= 65535;
 		if (gstate_c.Use(GPU_USE_DEPTH_CLAMP)) {
 			if (minProjZ < 0 || maxProjZ > 65535) {
 				flags |= ClipInfoFlags::DepthClamp;
 			}
-		} else if (minVertexZ <= 0 || maxVertexZ >= 65535 || (clipsNear && (nearZ < 0 || nearZ > 65535))) {
+		} else if (!flatInside && (minVertexZ <= 0 || maxVertexZ >= 65535 || (clipsNear && (nearZ < 0 || nearZ > 65535)))) {
 			// Including vertices right on the limit (Puyo Puyo Fever 2's flat Z = 0 ground): hardware clamp keeps
 			// what rounding puts just outside, the clip without it doesn't. On the near plane, losing that is the
 			// near clip.
@@ -766,18 +826,21 @@ ClipInfoFlags DrawEngineCommon::UncheckedClipInfoFlags() {
 	if (gstate.isModeThrough() || gstate.isModeClear()) {
 		return flags;
 	}
-	// Hardware depth clamp and clip planes are always on for these, so do the same with the fallbacks.
+	// Hardware depth clamp and clip planes are always on for these, so do the same with the fallbacks, except
+	// the depth clamp on skinned draws. It writes gl_FragDepth, which turns off early depth testing (10% of
+	// God of War's time at 3x on a Mali-G57), and characters rarely reach the near or far plane. Morphed draws
+	// are rare.
+	const bool skinned = (gstate.vertType & GE_VTYPE_WEIGHT_MASK) != 0;
 	// Not on the Wii U, which clamps by turning off Z clipping: nothing has checked these draws for vertices behind
 	// the near plane, which would then be drawn unclipped (streaks across Dissidia's screen).
 #if !PPSSPP_PLATFORM(WIIU)
-	if (needFragmentDepthClamp() && !gstate_c.Use(GPU_USE_DEPTH_CLAMP)) {
+	if (needFragmentDepthClamp() && !gstate_c.Use(GPU_USE_DEPTH_CLAMP) && !skinned) {
 		flags |= ClipInfoFlags::Valid | ClipInfoFlags::DepthClampFragment;
 	}
 #endif
 	if (needFragmentMinMaxClipping() && !gstate_c.Use(GPU_USE_CLIP_DISTANCE)) {
 		// The discard costs fill rate (a quarter of the frame in Tekken 6 at 4x on Mali), and skinned draws are
 		// rarely past the range, so they're checked once decoded. Morphed ones are rare, and keep it.
-		const bool skinned = (gstate.vertType & GE_VTYPE_WEIGHT_MASK) != 0;
 		flags |= ClipInfoFlags::Valid | (skinned ? ClipInfoFlags::MinMaxZCheck : ClipInfoFlags::MinMaxZDiscard);
 	}
 	return flags;
@@ -862,11 +925,16 @@ void DrawEngineCommon::CheckSkinnedMinMaxZ(bool useHWTransform) {
 	}
 }
 
-bool DrawEngineCommon::TestBoundingBoxFast(const float *cullMatrix, const void *vdata, const void *idata, int vertexCount, const VertexDecoder *dec, u32 vertType, ClipInfoFlags *flags, bool cpuCullSupported) {
+bool DrawEngineCommon::TestBoundingBoxFast(const float *cullMatrix, const void *vdata, const void *idata, int vertexCount, const VertexDecoder *dec, u32 vertType, ClipInfoFlags *flags, bool cpuCullSupported, bool *behindNear) {
 	WIIU_PERF(WPS_BBOX);
 	// Although this may lead to drawing that shouldn't happen, the viewport is more complex on VR.
 	// Let's always say objects are within bounds.
 	if (gstate_c.Use(GPU_USE_VIRTUAL_REALITY)) {
+		return true;
+	} else if (gstate_c.cameraChanged) {
+		// The 3D camera hacks show what the game thinks is off screen, and move triangles out of the range the
+		// PSP culls them at. Draw everything, with the depth handling of draws that skip this test.
+		*flags = UncheckedClipInfoFlags();
 		return true;
 	} else if (vertexCount == 0) {
 		return false;
@@ -878,36 +946,36 @@ bool DrawEngineCommon::TestBoundingBoxFast(const float *cullMatrix, const void *
 	switch (vertType & GE_VTYPE_IDX_MASK) {
 	case GE_VTYPE_IDX_NONE:
 		switch (vertType & GE_VTYPE_POS_MASK) {
-		case GE_VTYPE_POS_8BIT: return ::TestBoundingBoxFast<GE_VTYPE_POS_8BIT, GE_VTYPE_IDX_NONE>(cullMatrix, vdata, nullptr, vertexCount, dec, cpuCullSupported, flags);
-		case GE_VTYPE_POS_16BIT: return ::TestBoundingBoxFast<GE_VTYPE_POS_16BIT, GE_VTYPE_IDX_NONE>(cullMatrix, vdata, nullptr, vertexCount, dec, cpuCullSupported, flags);
-		case GE_VTYPE_POS_FLOAT: return ::TestBoundingBoxFast<GE_VTYPE_POS_FLOAT, GE_VTYPE_IDX_NONE>(cullMatrix, vdata, nullptr, vertexCount, dec, cpuCullSupported, flags);
+		case GE_VTYPE_POS_8BIT: return ::TestBoundingBoxFast<GE_VTYPE_POS_8BIT, GE_VTYPE_IDX_NONE>(cullMatrix, vdata, nullptr, vertexCount, dec, cpuCullSupported, flags, behindNear);
+		case GE_VTYPE_POS_16BIT: return ::TestBoundingBoxFast<GE_VTYPE_POS_16BIT, GE_VTYPE_IDX_NONE>(cullMatrix, vdata, nullptr, vertexCount, dec, cpuCullSupported, flags, behindNear);
+		case GE_VTYPE_POS_FLOAT: return ::TestBoundingBoxFast<GE_VTYPE_POS_FLOAT, GE_VTYPE_IDX_NONE>(cullMatrix, vdata, nullptr, vertexCount, dec, cpuCullSupported, flags, behindNear);
 		default:
 			break;
 		}
 		break;
 	case GE_VTYPE_IDX_8BIT:
 		switch (vertType & GE_VTYPE_POS_MASK) {
-		case GE_VTYPE_POS_8BIT: return ::TestBoundingBoxFast<GE_VTYPE_POS_8BIT, GE_VTYPE_IDX_8BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags);
-		case GE_VTYPE_POS_16BIT: return ::TestBoundingBoxFast<GE_VTYPE_POS_16BIT, GE_VTYPE_IDX_8BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags);
-		case GE_VTYPE_POS_FLOAT: return ::TestBoundingBoxFast<GE_VTYPE_POS_FLOAT, GE_VTYPE_IDX_8BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags);
+		case GE_VTYPE_POS_8BIT: return ::TestBoundingBoxFast<GE_VTYPE_POS_8BIT, GE_VTYPE_IDX_8BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags, behindNear);
+		case GE_VTYPE_POS_16BIT: return ::TestBoundingBoxFast<GE_VTYPE_POS_16BIT, GE_VTYPE_IDX_8BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags, behindNear);
+		case GE_VTYPE_POS_FLOAT: return ::TestBoundingBoxFast<GE_VTYPE_POS_FLOAT, GE_VTYPE_IDX_8BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags, behindNear);
 		default:
 			break;
 		}
 		break;
 	case GE_VTYPE_IDX_16BIT:
 		switch (vertType & GE_VTYPE_POS_MASK) {
-		case GE_VTYPE_POS_8BIT: return ::TestBoundingBoxFast<GE_VTYPE_POS_8BIT, GE_VTYPE_IDX_16BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags);
-		case GE_VTYPE_POS_16BIT: return ::TestBoundingBoxFast<GE_VTYPE_POS_16BIT, GE_VTYPE_IDX_16BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags);
-		case GE_VTYPE_POS_FLOAT: return ::TestBoundingBoxFast<GE_VTYPE_POS_FLOAT, GE_VTYPE_IDX_16BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags);
+		case GE_VTYPE_POS_8BIT: return ::TestBoundingBoxFast<GE_VTYPE_POS_8BIT, GE_VTYPE_IDX_16BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags, behindNear);
+		case GE_VTYPE_POS_16BIT: return ::TestBoundingBoxFast<GE_VTYPE_POS_16BIT, GE_VTYPE_IDX_16BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags, behindNear);
+		case GE_VTYPE_POS_FLOAT: return ::TestBoundingBoxFast<GE_VTYPE_POS_FLOAT, GE_VTYPE_IDX_16BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags, behindNear);
 		default:
 			break;
 		}
 		break;
 	case GE_VTYPE_IDX_32BIT:
 		switch (vertType & GE_VTYPE_POS_MASK) {
-		case GE_VTYPE_POS_8BIT: return ::TestBoundingBoxFast<GE_VTYPE_POS_8BIT, GE_VTYPE_IDX_32BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags);
-		case GE_VTYPE_POS_16BIT: return ::TestBoundingBoxFast<GE_VTYPE_POS_16BIT, GE_VTYPE_IDX_32BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags);
-		case GE_VTYPE_POS_FLOAT: return ::TestBoundingBoxFast<GE_VTYPE_POS_FLOAT, GE_VTYPE_IDX_32BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags);
+		case GE_VTYPE_POS_8BIT: return ::TestBoundingBoxFast<GE_VTYPE_POS_8BIT, GE_VTYPE_IDX_32BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags, behindNear);
+		case GE_VTYPE_POS_16BIT: return ::TestBoundingBoxFast<GE_VTYPE_POS_16BIT, GE_VTYPE_IDX_32BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags, behindNear);
+		case GE_VTYPE_POS_FLOAT: return ::TestBoundingBoxFast<GE_VTYPE_POS_FLOAT, GE_VTYPE_IDX_32BIT>(cullMatrix, vdata, idata, vertexCount, dec, cpuCullSupported, flags, behindNear);
 		default:
 			break;
 		}
@@ -915,8 +983,8 @@ bool DrawEngineCommon::TestBoundingBoxFast(const float *cullMatrix, const void *
 	default:
 		break;
 	}
-	_dbg_assert_(false);
-	return true;
+	// This position is reached in Kenka Banchou: Tokyo Battle Royale framedumps. Pos = 0, so invalid draw.
+	return false;
 }
 
 // 2D bounding box test against scissor. No indexing yet.
@@ -1220,7 +1288,7 @@ void DrawEngineCommon::DepthRasterSubmitHW(GEPrimitiveType prim, int vertexCount
 bool DrawEngineCommon::CpuLightsClipped() const {
 	// With the clip distance, the GPU clips lit draws after lighting like the GE, but can't range cull what clipping
 	// makes.
-	return cpuLitStreamSupported_ && gstate.isLightingEnabled() && gstate.getShadeMode() != GE_SHADE_FLAT &&
+	return cpuLitStreamSupported_ && gstate.isLightingEnabled() &&
 		(!gstate_c.Use(GPU_USE_CLIP_DISTANCE) || PSP_CoreParameter().compat.flags().CorrectCullAfterClip);
 }
 
@@ -1281,8 +1349,7 @@ int DrawEngineCommon::ClipCullPrims(GEPrimitiveType prim, u8 *verts, const DecVt
 	// near plane. The new vertices are interpolated from the decoded ones, so the GPU transforms them like the rest.
 	// That's only right where the vertex outputs are linear in them: the GE interpolates the lit colors, so with
 	// lighting, the ends of the clipped edges are lit here (fmt.cpuLit), and the new vertices take those colors.
-	// Normal-based texgen and flat shading (whose provoking colors would have to move) are left to the GPU's clip
-	// distance, culling only what is culled whole.
+	// Normal-based texgen is left to the GPU's clip distance, culling only what is culled whole.
 	const bool rangeCulling = gstate_c.Use(GPU_USE_VS_RANGE_CULLING) && gstate_c.submitType == SubmitType::DRAW;
 	const bool canClip = CpuCanClipAll() && (!gstate.isLightingEnabled() || fmt.cpuLit);
 	const bool reversed = BatchTrianglesReversed();
@@ -1342,10 +1409,20 @@ int DrawEngineCommon::ClipCullPrims(GEPrimitiveType prim, u8 *verts, const DecVt
 		cpuLitColors_[v * 2 + 1] = lmode ? (c1.ToRGBA() & 0x00FFFFFF) : 0;
 	};
 
-	auto makeVertex = [&](int in, int outside, float t) {
-		u8 *dst = verts + vertCount * stride;
-		const u8 *a = verts + in * stride;
-		const u8 *b = verts + outside * stride;
+	// With flat shading, the triangles clipping makes all take the colors of the provoking vertex (the last) of the
+	// triangle they came from, like ProcessTriangle. Each has a vertex clipping made last, whose colors are set
+	// to those, or n, which is copied with them unless it's the provoking vertex itself. The triangles keep their
+	// vertex order, which the depth they rasterize at can depend on.
+	const bool flat = gstate.getShadeMode() == GE_SHADE_FLAT;
+	int provoking = 0;
+
+	// The colors of the vertex being made, from vertex in and outside at t.
+	auto setColors = [&](u8 *dst, int in, int outside, float t) {
+		if (flat) {
+			in = provoking;
+			outside = provoking;
+			t = 0.0f;
+		}
 		if (fmt.cpuLit) {
 			lightVertex(in);
 			lightVertex(outside);
@@ -1361,13 +1438,30 @@ int DrawEngineCommon::ClipCullPrims(GEPrimitiveType prim, u8 *verts, const DecVt
 			// Use them.
 			litDst[7] = 255;
 		}
+		const u8 *a = verts + in * stride;
+		const u8 *b = verts + outside * stride;
+		if (fmt.c0fmt) LerpComponent(fmt.c0fmt, dst + fmt.c0off, a + fmt.c0off, b + fmt.c0off, t);
+		if (fmt.c1fmt) LerpComponent(fmt.c1fmt, dst + fmt.c1off, a + fmt.c1off, b + fmt.c1off, t);
+	};
+
+	auto makeVertex = [&](int in, int outside, float t) {
+		u8 *dst = verts + vertCount * stride;
+		const u8 *a = verts + in * stride;
+		const u8 *b = verts + outside * stride;
+		setColors(dst, in, outside, t);
 		LerpComponent(DEC_FLOAT_3, dst + fmt.posoff, a + fmt.posoff, b + fmt.posoff, t);
 		if (fmt.nrmfmt) LerpComponent(fmt.nrmfmt, dst + fmt.nrmoff, a + fmt.nrmoff, b + fmt.nrmoff, t);
 		if (fmt.uvfmt) LerpComponent(fmt.uvfmt, dst + fmt.uvoff, a + fmt.uvoff, b + fmt.uvoff, t);
-		if (fmt.c0fmt) LerpComponent(fmt.c0fmt, dst + fmt.c0off, a + fmt.c0off, b + fmt.c0off, t);
-		if (fmt.c1fmt) LerpComponent(fmt.c1fmt, dst + fmt.c1off, a + fmt.c1off, b + fmt.c1off, t);
 		if (fmt.w0fmt) LerpComponent(fmt.w0fmt, dst + fmt.w0off, a + fmt.w0off, b + fmt.w0off, t);
 		if (fmt.w1fmt) LerpComponent(fmt.w1fmt, dst + fmt.w1off, a + fmt.w1off, b + fmt.w1off, t);
+		return (u16)vertCount++;
+	};
+
+	// For flat shading: vertex v, with the provoking vertex's colors.
+	auto copyVertex = [&](int v) {
+		u8 *dst = verts + vertCount * stride;
+		memcpy(dst, verts + v * stride, stride);
+		setColors(dst, v, v, 0.0f);
 		return (u16)vertCount++;
 	};
 
@@ -1417,7 +1511,7 @@ int DrawEngineCommon::ClipCullPrims(GEPrimitiveType prim, u8 *verts, const DecVt
 			madeOutside[j] = rangeCulling && NearPointOutsideRange(&clipPos_[from[j] * 4], &clipPos_[to[j] * 4], t[j]);
 		}
 
-		if (!canClip || vertCount + 2 > maxVerts) {
+		if (!canClip || vertCount + 3 > maxVerts) {
 			// Leave the clipping to the GPU, culling only if every part would be culled: b is in both halves.
 			if (!(numOutside == 1 ? madeOutside[1] : (madeOutside[0] || madeOutside[1]))) {
 				emit(tri);
@@ -1426,6 +1520,7 @@ int DrawEngineCommon::ClipCullPrims(GEPrimitiveType prim, u8 *verts, const DecVt
 			continue;
 		}
 
+		provoking = tri[2];
 		if (numOutside == 2) {
 			if (madeOutside[0] || madeOutside[1]) {
 				continue;
@@ -1451,7 +1546,7 @@ int DrawEngineCommon::ClipCullPrims(GEPrimitiveType prim, u8 *verts, const DecVt
 			emit(sub);
 		}
 		u16 sub[3];
-		sub[0] = p; sub[first] = b; sub[second] = n;
+		sub[0] = p; sub[first] = b; sub[second] = (flat && !reversed && n != provoking) ? copyVertex(n) : n;
 		emit(sub);
 	}
 
@@ -1850,8 +1945,10 @@ Mat4F32 ComputeFinalProjMatrix() {
 	};
 
 	// TODO: Simply use Mat4F32 m(gstate_c.worldviewproj);
-	Mat4F32 wv = Mul4x3By4x4(Mat4x3F32(gstate.worldMatrix), Mat4F32::Load4x3(gstate.viewMatrix));
-	Mat4F32 m = Mul4x4By4x4(wv, Mat4F32(gstate.projMatrix));
+	float viewTemp[12];
+	Mat4F32 wv = Mul4x3By4x4(Mat4x3F32(gstate.worldMatrix), Mat4F32::Load4x3(GetRenderViewMatrix(viewTemp)));
+	float temp[16];
+	Mat4F32 m = Mul4x4By4x4(wv, Mat4F32(GetRenderProjMatrix(temp)));
 	// NOTE: Applying the translation actually works pre-divide, since W is also affected.
 	Vec4F32 scale = Vec4F32::LoadF24x3_One(&gstate.viewportxscale);
 	Vec4F32 translate = Vec4F32::Load(viewportTranslate);

@@ -223,13 +223,18 @@ tests_good = [
   "font/charglyphimage",
   "font/charglyphimageclip",
   "font/charimagerect",
+  "font/charinfo",
   "font/find",
   "font/fontinfo",
   "font/fontinfobyindex",
   "font/fontlist",
   "font/optimum",
   "font/resolution",
+  "font/select",
+  "font/shadowglyphimage",
+  "font/shadowglyphimageclip",
   "font/shadowimagerect",
+  "font/shadowinfo",
   "gpu/bounding/count",
   "gpu/bounding/planes",
   "gpu/bounding/vertexaddr",
@@ -353,6 +358,7 @@ tests_good = [
   "io/file/file",
   "io/file/rename",
   "io/fatmsdevctl/fatmsdevctl",
+  "io/xmbdevctl/xmbdevctl",
   "io/directory/directory",
   "io/stat/stat",
   "io/stat/readonly",
@@ -599,6 +605,7 @@ tests_good = [
   "umd/wait/wait",
   "umd/register",
   "video/mpeg/cscvme",
+  "video/mpeg/cscmirror",
   "video/mpeg/ringbuffer/avail",
   "video/mpeg/ringbuffer/construct",
   "video/mpeg/ringbuffer/destruct",
@@ -620,12 +627,16 @@ tests_good = [
   "video/psmfplayer/stop",
   # Two-console tests: run on two instances, through the built-in relay and in P2P (see run_pair_tests).
   "net/adhoc/pair/basic",
+  "net/adhoc/pair/joindata",
   "net/adhoc/pair/joinrace",
+  "net/adhoc/pair/leftdata",
+  "net/adhoc/pair/leftptp",
   "net/adhoc/pair/listsizes",
   "net/adhoc/pair/matching",
   "net/adhoc/pair/matching2",
   "net/adhoc/pair/matching3",
   "net/adhoc/pair/matchingorder",
+  "net/adhoc/pair/pdpleave",
   "net/adhoc/pair/ptpmsg",
   "net/adhoc/pair/ptppoll",
   "net/adhoc/pair/scaninfo",
@@ -734,14 +745,10 @@ tests_next = [
   "audio/output2/frequency",
   "audio/output2/rest",
   "font/fonttest",
-  "font/charinfo",
   "font/newlib",
   "font/open",
   "font/openfile",
   "font/openmem",
-  "font/shadowglyphimage",
-  "font/shadowglyphimageclip",
-  "font/shadowinfo",
   "gpu/displaylist/state",
   "gpu/ge/edramswizzle",
   "gpu/primitives/indices32",
@@ -751,6 +758,7 @@ tests_next = [
   "gpu/signals/jumps",
   "gpu/signals/simple",
   "gpu/simple/simple",
+  "gpu/textures/mipunset",  # DXT1 with stride 0 at a constant level 1 filters in black at (1,1)
   "intr/waits",
   "me/audiofifo",  # needs the Media Engine on, and Sony's ME firmware installed
   "me/vram",  # needs the Media Engine on, and Sony's ME firmware installed
@@ -785,13 +793,16 @@ tests_next = [
   "net/inet/stats",
   "net/inet/tcp",
   "net/inet/udp",
+  "net/inet/socktypes",  # Type 10 passes; the non-blocking connect errno and mixed TCP/type 10 connects don't.
   "net/primary/ether",
   # Two-console tests: run on two instances, through the built-in relay and in P2P (see run_pair_tests).
   "net/adhoc/discover",  # A console alone sleeps until another comes near; PPSSPP wakes at once
   "net/adhoc/pair/discover",  # Same, and the host sees a joiner before the joiner sees it (the host leaves first)
   "net/adhoc/pair/flow",  # PDP matches; the PTP send and receive windows aren't emulated
   "net/adhoc/pair/gamemode",
+  "net/adhoc/pair/joinptp",  # A PTP connection comes up before the peer is in the peer list; on a PSP only after
   "net/adhoc/pair/lifecycle",
+  "net/adhoc/pair/ptpsendlen",  # A send that doesn't fit takes nothing rather than what fits, and as in flow, a sender's buffer doesn't stay full while the receiver doesn't read
   "sysmem/partition",
   # These two mbx tests only appeared to work because they papered over bugs 
 

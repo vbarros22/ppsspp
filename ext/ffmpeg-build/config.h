@@ -43,7 +43,6 @@
 #else
 #define FF_PPSSPP_WIIU 0
 #endif
-#define FF_PPSSPP_POSIX_FULL (FF_PPSSPP_POSIX && !FF_PPSSPP_WIIU)
 
 #if defined(__linux__)
 #define FF_PPSSPP_LINUX 1
@@ -57,8 +56,17 @@
 #define FF_PPSSPP_BSD 0
 #endif
 
+/* POSIX, minus what newlib and libnx don't have on the Switch: no sys/mman.h, dlfcn.h or
+   sys/un.h, and no sysconf() or posix_memalign() to link against (memalign() is there). */
+#if defined(__SWITCH__)
+#define FF_PPSSPP_SWITCH 1
+#else
+#define FF_PPSSPP_SWITCH 0
+#endif
+#define FF_PPSSPP_POSIX_FULL (FF_PPSSPP_POSIX && !FF_PPSSPP_WIIU && !FF_PPSSPP_SWITCH)
+
 /* The BSDs' malloc.h is missing or an #error. */
-#if defined(_WIN32) || defined(__linux__) || defined(__WIIU__)
+#if defined(_WIN32) || defined(__linux__) || defined(__WIIU__) || defined(__SWITCH__)
 #define FF_PPSSPP_MALLOC_H 1
 #else
 #define FF_PPSSPP_MALLOC_H 0
@@ -282,7 +290,7 @@
 #define HAVE_DEV_VIDEO_METEOR_IOCTL_METEOR_H 0
 #define HAVE_DIRECT_H FF_PPSSPP_WIN32
 #define HAVE_DIRENT_H FF_PPSSPP_POSIX
-#define HAVE_DLFCN_H FF_PPSSPP_POSIX
+#define HAVE_DLFCN_H FF_PPSSPP_POSIX_FULL
 #define HAVE_D3D11_H 0
 #define HAVE_DXVA_H 0
 #define HAVE_ES2_GL_H 0
@@ -377,10 +385,10 @@
 #define HAVE_LZO1X_999_COMPRESS 0
 #define HAVE_MACH_ABSOLUTE_TIME 0
 #define HAVE_MAPVIEWOFFILE FF_PPSSPP_WIN32_DESKTOP
-#define HAVE_MEMALIGN FF_PPSSPP_WIIU
+#define HAVE_MEMALIGN (FF_PPSSPP_WIIU || FF_PPSSPP_SWITCH)
 #define HAVE_MKSTEMP FF_PPSSPP_POSIX
 #define HAVE_MMAP FF_PPSSPP_POSIX_FULL
-#define HAVE_MPROTECT FF_PPSSPP_POSIX
+#define HAVE_MPROTECT (FF_PPSSPP_POSIX && !FF_PPSSPP_SWITCH)
 #define HAVE_NANOSLEEP FF_PPSSPP_POSIX
 #define HAVE_PEEKNAMEDPIPE 0
 #define HAVE_POSIX_MEMALIGN FF_PPSSPP_POSIX_FULL

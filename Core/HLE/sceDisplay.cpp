@@ -113,6 +113,9 @@ static int lagSyncEvent = -1;
 static double lagSyncRealBase = 0.0;
 static u64 lagSyncEmuBase = 0;
 static float lagSyncScale = 1.0f;
+// Take the base at the next sync. Set where host time passes before emulation runs again (the rest
+// of a boot or of a state load), which isn't emulation falling behind and mustn't be caught up.
+static bool lagSyncRebase = false;
 static bool lagSyncScheduled = false;
 static const int LAG_SYNC_INTERVAL_US = 1000;
 // Further behind than this (a pause, or loading), start over from now instead of catching up. Like the
@@ -167,11 +170,20 @@ static double curFrameTime;
 static double lastFrameTime;
 static double nextFrameTime;
 static int numVBlanksSinceFlip;
-// Host timestamp of the last flip we let through, for the fast-forward flip limiter in
-// __DisplayFlip. Up here with the rest of them so a boot resets it - as a static inside the
-// function it kept a timestamp from whatever ran before, and the first flip of a new game was
-// compared against it.
-static double lastFlipHostTime;
+// Host time when emulation of the current host frame started, for the fast-forward flip limiter in
+// __DisplayFlip. Reset on boot, so the first flip of a new game isn't compared against a timestamp
+// from whatever ran before.
+static double hostFrameStartTime;
+// The real time each frame took, waits for the GPU included, averaged over a window of host frames
+// (a single one is too noisy: with frames in flight, the GPU wait doesn't land in every host frame).
+constexpr double FRAME_TIME_WINDOW = 0.25;
+static double frameTimeWindowStart;
+static int frameTimeWindowFrames;
+static double frameTimePerFrame;
+// Host time the next frame may start at, to cap fast-forward speed when flips are skipped.
+static double fastForwardNextTime;
+// 2000%.
+constexpr double FAST_FORWARD_SKIP_FLIP_MAX_SPEED = 20.0;
 
 const int PSP_DISPLAY_MODE_LCD = 0;
 
@@ -211,6 +223,10 @@ static u64 lastVblankTicks = 0;
 // When the GE was done with the last frame, paced or not. 0 when there's none yet.
 static u64 pacedFrameDoneTicks = 0;
 static bool flippedSincePacedFrame = false;
+// Times the game switched to a different framebuffer: its real frame rate, for headless's
+// --frame-stats. Setting the same buffer again (some games do it every vblank) doesn't count.
+static u32 lastSetTopaddr = 0;
+static int framebufChanges = 0;
 // How far past a vblank a paced frame is done.
 static const double PACE_MARGIN_MS = 1.0;
 
@@ -281,13 +297,19 @@ static void ScheduleLagSync() {
 	ResetLagSyncWindow(time_now_d());
 	lagSyncIdleWindows = 0;
 	if (lagSyncScheduled) {
-		ResetLagSyncBase();
+		lagSyncRebase = true;
 		CoreTiming::ScheduleEvent(usToCycles(LAG_SYNC_INTERVAL_US), lagSyncEvent, 0);
 	}
 }
 
+// wakeUs: the extra exit cost of the threads this vblank released.
+static void SetVblankHandlerCosts(int wakeUs) {
+	__SetIntrHandlerCosts(PSP_VBLANK_INTR, (int)usToCycles(VBLANK_HANDLER_ENTRY_US), (int)usToCycles(VBLANK_HANDLER_EXIT_US + wakeUs));
+}
+
 void __DisplayInit() {
 	__DisplaySetFramerate();
+	SetVblankHandlerCosts(0);
 	hasSetMode = false;
 	mode = 0;
 	resumeMode = 0;
@@ -329,7 +351,11 @@ void __DisplayInit() {
 	curFrameTime = 0.0;
 	nextFrameTime = 0.0;
 	lastFrameTime = 0.0;
-	lastFlipHostTime = 0.0;
+	hostFrameStartTime = 0.0;
+	frameTimeWindowStart = 0.0;
+	frameTimeWindowFrames = 0;
+	frameTimePerFrame = 0.0;
+	fastForwardNextTime = 0.0;
 
 	__KernelRegisterWaitTypeFuncs(WAITTYPE_VBLANK, __DisplayVblankBeginCallback, __DisplayVblankEndCallback);
 }
@@ -355,6 +381,12 @@ void __DisplayDoState(PointerWrap &p) {
 	auto s = p.Section("sceDisplay", 1, 8);
 	if (!s)
 		return;
+
+	if (p.mode == p.MODE_READ) {
+		// What a state from before the interrupt handlers saved their costs gets. A newer one
+		// overwrites this when the handlers are loaded, which comes later.
+		SetVblankHandlerCosts(0);
+	}
 
 	Do(p, framebuf);
 	Do(p, latchedFramebuf);
@@ -402,7 +434,7 @@ void __DisplayDoState(PointerWrap &p) {
 			if (lagSyncScheduled != WantLagSyncPacing()) {
 				ScheduleLagSync();
 			} else {
-				ResetLagSyncBase();
+				lagSyncRebase = true;
 			}
 		}
 	} else {
@@ -510,6 +542,18 @@ void __DisplayVblankEndCallback(SceUID threadID, SceUID prevCallbackId) {
 void __DisplaySetWasPaused() {
 	wasPaused = true;
 	ResetLagSyncWindow(time_now_d());
+}
+
+void __DisplayStartHostFrame() {
+	const double now = time_now_d();
+	if (now - frameTimeWindowStart >= FRAME_TIME_WINDOW) {
+		if (frameTimeWindowStart != 0.0) {
+			frameTimePerFrame = (now - frameTimeWindowStart) / std::max(frameTimeWindowFrames, 1);
+		}
+		frameTimeWindowStart = now;
+		frameTimeWindowFrames = 0;
+	}
+	hostFrameStartTime = now;
 }
 
 // TODO: Should return 59.997?
@@ -717,6 +761,10 @@ void __DisplayGetLagSyncStats(LagSyncStats *stats) {
 	stats->bursting = lagSyncBursting;
 }
 
+void __DisplayRestartLagSyncClock() {
+	lagSyncRebase = true;
+}
+
 double __DisplayGetLagSyncBehindPeak() {
 	return lagSyncBehindPeakUs.load(std::memory_order_relaxed) / 1000000.0;
 }
@@ -764,7 +812,7 @@ void hleEnterVblank(u64 userdata, int cyclesLate) {
 		}
 	}
 	const int wakeUs = released > 0 ? 7 + 3 * (released - 1) : 0;
-	__SetIntrHandlerCosts(PSP_VBLANK_INTR, (int)usToCycles(VBLANK_HANDLER_ENTRY_US), (int)usToCycles(VBLANK_HANDLER_EXIT_US + wakeUs));
+	SetVblankHandlerCosts(wakeUs);
 
 	const bool taken = __InterruptsEnabled() && !__IsInInterrupt();
 	const int handlers = __TriggerInterrupt(PSP_INTR_IMMEDIATE | PSP_INTR_ONLY_IF_ENABLED | PSP_INTR_ALWAYS_RESCHED, PSP_VBLANK_INTR, PSP_INTR_SUB_ALL);
@@ -876,16 +924,37 @@ void __DisplayFlip(int cyclesLate) {
 
 	g_frameTiming.ComputePresentMode(draw, refreshRateNeedsSkip);
 
-	// Alternative to frameskip fast-forward, where we draw everything.
-	// Useful if skipping a frame breaks graphics or for checking drawing speed.
+	// Fast-forward where the present would wait for vsync: keep emulating frames without flipping until
+	// this host frame has used up one refresh interval. That's measured from when the host frame started
+	// running the CPU, not from the last flip: after a flip, a FIFO present blocks for most of an interval,
+	// and counting that let every frame flip, which held fast-forward to one emulated frame per vsync.
 	if (g_frameTiming.FastForwardNeedsSkipFlip() && (!FrameTimingThrottled() || refreshRateNeedsSkip)) {
-		double now = time_now_d();
-		if ((now - lastFlipHostTime) < 1.0f / refreshRate) {
+		if (!throttle && !PSP_CoreParameter().headLess) {
+			// Without flips to wait for, this can run hundreds of times faster than real time, which is no
+			// use to someone playing. Cap it (not in headless, which runs tests as fast as it can).
+			double now = time_now_d();
+			const double step = numVBlanksSinceFlip * timePerVblank / FAST_FORWARD_SKIP_FLIP_MAX_SPEED;
+			// Don't build up a debt to catch up on, after a slow frame or a pause.
+			fastForwardNextTime = std::max(fastForwardNextTime + step, now - step);
+			if (now < fastForwardNextTime) {
+				WaitUntil(now, fastForwardNextTime, "fast-forward-cap");
+			}
+		}
+		// At most 60 flips a second, also on faster displays. Android reports the display's 120Hz while we
+		// ask it (with setFrameRate) to present at 60, and a shorter interval left half of each one waiting
+		// in present.
+		const double flipInterval = 1.0 / std::min(refreshRate, 60.0f);
+		// Skipped frames are still drawn, so when the GPU is what limits speed, skipping flips doesn't go any
+		// faster. It only queues up several frames of GPU work, which then stalls emulation all at once:
+		// the screen updates a few times a second and the audio stutters. So if frames have recently been
+		// taking clearly longer than a flip interval each, flip every frame. When flipping every frame of a
+		// fast game, a FIFO present holds each frame to exactly one interval, which stays below this.
+		const bool slowFrames = frameTimePerFrame > flipInterval * 1.2;
+		if (!slowFrames && time_now_d() - hostFrameStartTime < flipInterval) {
 			forceNoFlip = true;
-		} else {
-			lastFlipHostTime = now;
 		}
 	}
+	frameTimeWindowFrames++;
 
 	// Setting CORE_NEXTFRAME (which Core_NextFrame does) causes a swap.
 	const bool fbReallyDirty = gpu->FramebufferReallyDirty();
@@ -1014,8 +1083,9 @@ void hleLagSync(u64 userdata, int cyclesLate) {
 		scale = (float)framerate / fpsLimit;
 	}
 
-	if (scale != lagSyncScale) {
+	if (scale != lagSyncScale || lagSyncRebase) {
 		lagSyncScale = scale;
+		lagSyncRebase = false;
 		ResetLagSyncBase();
 	}
 
@@ -1198,6 +1268,10 @@ int sceDisplaySetFramebuf(MIPSState *mips, u32 topaddr, int linesize, int pixelf
 
 	if (topaddr != 0) {
 		flippedSincePacedFrame = true;
+		if (topaddr != lastSetTopaddr) {
+			framebufChanges++;
+			lastSetTopaddr = topaddr;
+		}
 	}
 
 	// No delaying while inside an interrupt.  It'll cause idle threads to starve.
@@ -1220,6 +1294,10 @@ static s64 VblankAtOrBefore(u64 ticks, s64 frameCycles) {
 	s64 offset = (s64)(ticks - lastVblankTicks);
 	s64 frames = offset >= 0 ? offset / frameCycles : -((-offset + frameCycles - 1) / frameCycles);
 	return (s64)lastVblankTicks + frames * frameCycles;
+}
+
+int __DisplayGetFramebufChanges() {
+	return framebufChanges;
 }
 
 bool __DisplayLimitTo30FPS() {

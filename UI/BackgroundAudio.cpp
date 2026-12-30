@@ -434,7 +434,7 @@ bool BackgroundAudio::Play() {
 	std::lock_guard<std::mutex> lock(mutex_);
 
 	// Immediately stop the sound if it is turned off while playing.
-	if (g_Config.iUIVolume <= 0) {
+	if (g_Config.iGamePreviewVolume <= 0) {
 		Clear(true);
 		System_AudioClear();
 		return true;
@@ -460,6 +460,9 @@ bool BackgroundAudio::Play() {
 				}
 				volumeFader_ = vol;
 			}
+		} else {
+			// Nothing was read, so don't play what the last call left in there.
+			memset(buffer_, 0, sz * 2 * sizeof(buffer_[0]));
 		}
 	} else {
 		for (int i = 0; i < sz * 2; i += 2) {
@@ -525,7 +528,7 @@ void BackgroundAudio::Update() {
 }
 
 double BackgroundAudio::PreviewVideoTime(const Path &game, bool pmfHasAudio, double ownTime) {
-	if (!pmfHasAudio || g_Config.iUIVolume <= 0) {
+	if (!pmfHasAudio || g_Config.iGamePreviewVolume <= 0) {
 		return ownTime;
 	}
 	std::lock_guard<std::mutex> lock(mutex_);
@@ -627,6 +630,9 @@ static Sample *LoadMp3(const uint8_t *data, size_t size) {
 	std::unique_ptr<AudioDecoder> decoder;
 	std::vector<int16_t> samples;
 	int16_t frameBuf[1152 * 2];
+	std::vector<uint8_t> frameCopy;
+	// At least ffmpeg's AV_INPUT_BUFFER_PADDING_SIZE.
+	constexpr int FRAME_PADDING = 64;
 	int sampleRate = 0;
 	int delay = 0;
 	int padding = 0;
@@ -652,9 +658,12 @@ static Sample *LoadMp3(const uint8_t *data, size_t size) {
 				continue;
 			}
 		}
+		// ffmpeg reads a little past the end of the frame, which for the last frame would be past the file's buffer.
+		frameCopy.assign(frameSize + FRAME_PADDING, 0);
+		memcpy(frameCopy.data(), data + pos, frameSize);
 		int consumed = 0;
 		int outSamples = 0;
-		if (frameRate == sampleRate && decoder->Decode(data + pos, frameSize, &consumed, 2, frameBuf, &outSamples)) {
+		if (frameRate == sampleRate && decoder->Decode(frameCopy.data(), frameSize, &consumed, 2, frameBuf, &outSamples)) {
 			samples.insert(samples.end(), frameBuf, frameBuf + outSamples * 2);
 		}
 		pos += frameSize;

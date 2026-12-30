@@ -215,6 +215,11 @@ static HLEHelperThread *asyncThreads[PSP_COUNT_FDS]{};
 static int asyncDefaultPriority = -1;
 // See sceIoDevctl("fatmsOem0:"). Not saved in states, since nothing reads it but the guest.
 static u32 g_fatmsOemValue = 0;
+// See sceIoDevctl("mscmhc0:", 0x0201580B / 0x0202580A). Not saved in states either.
+static u32 g_mscmhcCounters[4]{};
+// See sceIoDevctl("usbpspcm:"). Not saved in states: after a load, a register can fail as already
+// registered, or an unregister as not registered.
+static SceUID g_usbPspcmThread = -1;
 
 class FileNode : public KernelObject {
 public:
@@ -716,6 +721,8 @@ void __IoInit() {
 
 	memset(fds, 0, sizeof(fds));
 	g_fatmsOemValue = 0;
+	memset(g_mscmhcCounters, 0, sizeof(g_mscmhcCounters));
+	g_usbPspcmThread = -1;
 
 	ioManagerThreadEnabled = true;
 	ioManager.SetThreadEnabled(true);
@@ -968,10 +975,16 @@ void RoundToFATDateTimes(ScePspDateTime &ctime, ScePspDateTime &atime, ScePspDat
 
 // isFAT is whether the file lives on a FAT volume (the memory stick), which changes both the
 // permissions reported and whether st_private means anything.
-static void __IoGetStat(SceIoStat *stat, const PSPFileInfo &info, bool isFAT) {
+// dest is in PSP memory and need not be aligned, so the struct is filled in a local copy: storing
+// st_size straight into a misaligned buffer is a SIGBUS on 32-bit ARM.
+static void __IoGetStat(void *dest, const PSPFileInfo &info, bool isFAT) {
 	// Deliberately no memset: pspautotests io/stat poisons the struct and shows a real PSP writes
 	// only as far as the timestamps - the six st_private words come back exactly as the caller
 	// left them. Clearing the whole struct would destroy 24 bytes the kernel never touches.
+	SceIoStat local;
+	memcpy(&local, dest, sizeof(local));
+	SceIoStat *stat = &local;
+
 	int type, attr;
 	if (info.type & FILETYPE_DIRECTORY) {
 		type = SCE_STM_FDIR;
@@ -1004,6 +1017,7 @@ static void __IoGetStat(SceIoStat *stat, const PSPFileInfo &info, bool isFAT) {
 	if (!isFAT) {
 		stat->st_private[0] = info.startSector;
 	}
+	memcpy(dest, &local, sizeof(local));
 }
 
 static void __IoSchedAsync(FileNode *f, int fd, int usec) {
@@ -1098,8 +1112,8 @@ static u32 sceIoChstat(const char *filename, u32 iostatptr, u32 changebits) {
 		ERROR_LOG(Log::sceIo, "sceIoChstat: change creation time requested");
 	if (changebits & SCE_CST_AT)
 		ERROR_LOG(Log::sceIo, "sceIoChstat: change access time requested");
-	if (changebits & SCE_CST_MT)
-		ERROR_LOG_REPORT(Log::sceIo, "sceIoChstat: change modification time to %04d-%02d-%02d requested", iostat->st_m_time.year, iostat->st_m_time.month, iostat->st_m_time.day);
+	if (changebits & SCE_CST_MT)  // This is used by iso_tool, XMB, uo_snes9x and nothing else.
+		ERROR_LOG(Log::sceIo, "sceIoChstat: change modification time to %04d-%02d-%02d requested", iostat->st_m_time.year, iostat->st_m_time.month, iostat->st_m_time.day);
 	if (changebits & SCE_CST_PRVT)
 		ERROR_LOG(Log::sceIo, "sceIoChstat: change private data requested");
 	return 0;
@@ -1889,7 +1903,10 @@ static u32 sceIoRemove(const char *filename) {
 		return hleDelayResult(hleLogWarning(Log::sceIo, SCE_KERNEL_ERROR_ERRNO_NO_PERM), "file removed", 100);
 	}
 
-	pspFileSystem.RemoveFile(filename);
+	if (!pspFileSystem.RemoveFile(filename)) {
+		// The host refused (read-only, locked by another program). Not a case the PSP has.
+		return hleDelayResult(hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ERRNO_NO_PERM, "host delete failed"), "file removed", 100);
+	}
 	// TODO: This timing isn't necessarily accurate, low end for now.
 	return hleDelayResult(hleLogDebug(Log::sceIo, 0), "file removed", 100);
 }
@@ -1968,6 +1985,8 @@ static u32 IoOpenFatSearch(u32 argAddr, int argLen);
 static u32 IoGetstatFatComponentPath(u32 argAddr, int argLen);
 static u32 IoOpenFatComponentPath(u32 argAddr, int argLen);
 static u32 IoMkdirFatComponentPath(u32 argAddr, int argLen);
+static u32 IoRemoveFatComponentPath(u32 argAddr, int argLen);
+static u32 IoChstatFatComponentPath(u32 argAddr, int argLen);
 static u32 IoRenameFullPaths(u32 argAddr, int argLen);
 
 // Devctl 0x02425856: sets the code page for 8.3 names. From fatms.prx (6.61), which passes the
@@ -1985,6 +2004,38 @@ static u32 IoSetFatCodepage(u32 argAddr, int argLen) {
 // commands that call this, in case we misjudge a VSH caller's mode.
 static bool IoDevctlNeedsKernel(int cmd) {
 	return (cmd & 0x8000) != 0 && !hleIsKernelMode() && !__KernelCurThreadIsKernelMode();
+}
+
+// usbpspcm.prx (6.61), devctl handler at 08002d5c: 0x03415001 registers a thread with the PS3
+// connectivity driver and 0x03415002 unregisters it (both run 080022bc). The argument is the
+// thread's UID. The driver also starts a thread of its own on register, and on unregister
+// terminates both; we don't terminate the game's thread. Not recorded on hardware: the device only
+// appears once sceUsbStart("USBPSPCommunicationDriver") succeeds, and it doesn't with PSPLink on
+// the bus.
+static u32 IoUsbPspcmRegisterThread(bool doRegister, u32 argAddr, int argLen) {
+	if (argLen < 4 || !Memory::IsValid4AlignedAddress(argAddr)) {
+		return hleLogError(Log::sceIo, SCE_ERROR_USBPSPCM_INVALID_PARAMS, "bad args");
+	}
+	const SceUID threadID = (SceUID)Memory::ReadUnchecked_U32(argAddr);
+	u32 error;
+	if (!kernelObjects.Get<PSPThread>(threadID, error)) {
+		return hleLogError(Log::sceIo, SCE_ERROR_USBPSPCM_INVALID_PARAMS, "not a thread: %d", threadID);
+	}
+	if (doRegister) {
+		if (g_usbPspcmThread > 0) {
+			return hleLogError(Log::sceIo, SCE_ERROR_USBPSPCM_ALREADY_REGISTERED);
+		}
+		g_usbPspcmThread = threadID;
+		return hleLogDebug(Log::sceIo, 0, "registered thread %d", threadID);
+	}
+	if (g_usbPspcmThread < 0) {
+		return hleLogError(Log::sceIo, SCE_ERROR_USBPSPCM_NOT_REGISTERED);
+	}
+	if (g_usbPspcmThread != threadID) {
+		return hleLogError(Log::sceIo, SCE_ERROR_USBPSPCM_INVALID_PARAMS, "thread %d isn't registered", threadID);
+	}
+	g_usbPspcmThread = -1;
+	return hleLogDebug(Log::sceIo, 0, "unregistered thread %d", threadID);
 }
 
 static u32 sceIoDevctl(const char *name, int cmd, u32 argAddr, int argLen, u32 outPtr, int outLen) {
@@ -2110,8 +2161,11 @@ static u32 sceIoDevctl(const char *name, int cmd, u32 argAddr, int argLen, u32 o
 			return hleLogError(Log::sceIo, SCE_ERROR_MEMSTICK_DEVCTL_BAD_PARAMS);
 		}
 		break;
-	// TODO: What do these do?  Seem to require a u32 in, no output.
 	case 0x01F100A6:
+		// The UMD file seek ioctl (see sceIoIoctl), sent to the device. LocoRoco does this on umd1:
+		// with a 4-byte argument and runs fine with a 0, so don't report it.
+		return hleLogWarning(Log::sceIo, 0, "UNIMPL sceIoDevctl(\"%s\", %08x, %08x, %i, %08x, %i)", name, cmd, argAddr, argLen, outPtr, outLen);
+	// TODO: What do these do?  Seem to require a u32 in, no output.
 	case 0x01F100A8:
 	case 0x01F100A9:
 		return hleReportError(Log::sceIo, 0, "UNIMPL sceIoDevctl(\"%s\", %08x, %08x, %i, %08x, %i)", name, cmd, argAddr, argLen, outPtr, outLen);
@@ -2125,6 +2179,23 @@ static u32 sceIoDevctl(const char *name, int cmd, u32 argAddr, int argLen, u32 o
 			return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ILLEGAL_PERM);
 		}
 		return hleLogDebug(Log::sceIo, 0);
+	}
+
+	// lfatfs.prx (6.61, 08003178) flushes the flash FAT for 0x00005802 without reading the
+	// arguments. registry.prx sends it to flashfat1: after writing. Returns 0 on flashfat0: and
+	// flashfat1: (pspautotests io/xmbdevctl).
+	if (startsWithNoCase(name, "flashfat") && cmd == 0x00005802) {
+		return hleLogDebug(Log::sceIo, 0, "flush");
+	}
+
+	// The PSP Go's internal storage. The 6.x XMB asks it for free space on any model, and a PSP that
+	// isn't a Go has no such device (pspautotests io/xmbdevctl). We don't emulate a Go.
+	if (!strcmp(name, "ef0:")) {
+		return hleLogDebug(Log::sceIo, SCE_KERNEL_ERROR_NODEV, "no ef0:");
+	}
+
+	if (!strcmp(name, "usbpspcm:") && (cmd == 0x03415001 || cmd == 0x03415002)) {
+		return IoUsbPspcmRegisterThread(cmd == 0x03415001, argAddr, argLen);
 	}
 
 	// This should really send it on to a FileSystem implementation instead.
@@ -2264,20 +2335,46 @@ static u32 sceIoDevctl(const char *name, int cmd, u32 argAddr, int argLen, u32 o
 		case 0x02415862:
 			// Mkdir, with the path given the same way as 0x02415864.
 			return IoMkdirFatComponentPath(argAddr, argLen);
+		case 0x02435861:
+			// Remove, with the path given the same way as 0x02415864.
+			return IoRemoveFatComponentPath(argAddr, argLen);
+		case 0x02435867:
+			// Chstat, with the path given the same way as 0x02415864.
+			return IoChstatFatComponentPath(argAddr, argLen);
 		case 0x02415830:
 			return IoRenameFullPaths(argAddr, argLen);
 		case 0x0201580B:
-			// mscmhc0: only. From msstor.prx (6.61, case at 0800dc38): { u32 values[4], u32 mask }, where
-			// mask bit i stores values[i] in the driver (a negative mask stores all four). They're read
-			// on the stick's I/O paths, so probably retry or timeout settings; not traced. The Saved
-			// Data Utility sets them. Nothing for us to do.
+		{
+			// mscmhc0: only. { u32 values[4], u32 mask }, where mask bit i stores values[i] in the
+			// driver (a negative mask stores all four). They're counters, probably errors or retries.
 			if (strcmp(name, "mscmhc0:")) {
 				break;
 			}
 			if (!Memory::IsValidRange(argAddr, 20) || argLen < 20) {
 				return hleLogError(Log::sceIo, SCE_ERROR_MEMSTICK_DEVCTL_BAD_PARAMS);
 			}
-			return hleLogDebug(Log::sceIo, 0, "mask %08x", Memory::ReadUnchecked_U32(argAddr + 16));
+			const u32 mask = Memory::ReadUnchecked_U32(argAddr + 16);
+			for (int i = 0; i < 4; i++) {
+				if ((s32)mask < 0 || (mask & (1 << i))) {
+					g_mscmhcCounters[i] = Memory::ReadUnchecked_U32(argAddr + i * 4);
+				}
+			}
+			return hleLogDebug(Log::sceIo, 0, "mask %08x", mask);
+		}
+		case 0x0202580A:
+			// mscmhc0: only. Reads back the four counters 0x0201580B sets (msstor.prx 6.61, case at
+			// 0800dbf4). Fails unless outLen >= 16 and the output pointer is non-NULL.
+			if (strcmp(name, "mscmhc0:")) {
+				break;
+			}
+			if (!Memory::IsValidRange(outPtr, 16) || outLen < 16) {
+				return hleLogError(Log::sceIo, SCE_ERROR_MEMSTICK_DEVCTL_BAD_PARAMS);
+			}
+			for (int i = 0; i < 4; i++) {
+				Memory::WriteUnchecked_U32(g_mscmhcCounters[i], outPtr + i * 4);
+			}
+			NotifyMemInfo(MemBlockFlags::WRITE, outPtr, 16, "ms0:0202580A");
+			return hleLogDebug(Log::sceIo, 0);
 		}
 	}
 
@@ -2310,6 +2407,18 @@ static u32 sceIoDevctl(const char *name, int cmd, u32 argAddr, int argLen, u32 o
 			// Invalidate the driver's file table cache. We have none.
 			if (IoDevctlNeedsKernel(cmd)) {
 				return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ILLEGAL_PERM);
+			}
+			return hleLogDebug(Log::sceIo, 0);
+		case 0x0241d813:
+			// sysconf_plugin and update_plugin (6.61) send it through vshbridge, with a pointer to
+			// an empty string. fatms.prx (6.61, 08006e80) passes the string's first character to the
+			// storage driver, then a second driver call; not traced further. Kernel only
+			// (pspautotests io/xmbdevctl).
+			if (IoDevctlNeedsKernel(cmd)) {
+				return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ILLEGAL_PERM);
+			}
+			if (argLen < 4 || !Memory::IsValid4AlignedAddress(argAddr) || !Memory::ReadUnchecked_U32(argAddr)) {
+				return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ERRNO_INVALID_ARGUMENT, "bad args");
 			}
 			return hleLogDebug(Log::sceIo, 0);
 		case 0x02415830:
@@ -2967,6 +3076,21 @@ private:
 	std::vector<std::string> shortNames_;
 };
 
+// Matches ms0:/PSP/SAVEDATA however the game spells it ("ms0:PSP/SAVEDATA", trailing slash...)
+static bool IsSaveDataRoot(std::string_view path) {
+	if (!startsWithNoCase(path, "ms0:")) {
+		return false;
+	}
+	path.remove_prefix(4);
+	while (!path.empty() && path.front() == '/') {
+		path.remove_prefix(1);
+	}
+	while (!path.empty() && path.back() == '/') {
+		path.remove_suffix(1);
+	}
+	return equalsNoCase(path, "PSP/SAVEDATA");
+}
+
 static u32 sceIoDopen(const char *path) {
 	if (!path) {
 		// Not tested on the PSP. Matches sceIoOpen.
@@ -3038,7 +3162,20 @@ static u32 sceIoDopen(const char *path) {
 
 		dir->listing = filtered;
 	}
-	
+
+	// NHL 07 reads one SAVEDATA entry every other frame, three times over, before going online. With
+	// the hundreds of save folders an emulator memstick often has, that takes close to a minute.
+	if (PSP_CoreParameter().compat.flags().HideOtherGamesSaveData && IsSaveDataRoot(path)) {
+		const std::string discID = g_paramSFO.GetDiscID();
+		std::vector<PSPFileInfo> filtered;
+		for (const auto &entry : dir->listing) {
+			if (entry.name == "." || entry.name == ".." || startsWithNoCase(entry.name, discID)) {
+				filtered.push_back(entry);
+			}
+		}
+		dir->listing = filtered;
+	}
+
 	// TODO: The result is delayed only from the memstick, it seems.
 	return hleLogDebug(Log::sceIo, id);
 }
@@ -3241,6 +3378,44 @@ static u32 IoMkdirFatComponentPath(u32 argAddr, int argLen) {
 		return hleDelayResult(hleLogWarning(Log::sceIo, SCE_KERNEL_ERROR_ERRNO_FILE_ALREADY_EXISTS, "%s", path.c_str()), "mkdir", 1000);
 	}
 	return hleDelayResult(hleLogDebug(Log::sceIo, 0, "%s", path.c_str()), "mkdir", 1000);
+}
+
+// sceIoDevctl("ms0:", 0x02435861): sceIoRemove with the path given as UTF-16 components (see
+// IoOpenFatSearch). The argument is { path list, options }. From fatmsmod.prx (2.81, 08003fb8):
+// FAT request 0x59, which runs sceIoRemove's handler. 6.61's fatms.prx doesn't have it.
+static u32 IoRemoveFatComponentPath(u32 argAddr, int argLen) {
+	if (argLen < 8 || !Memory::IsValid4AlignedRange(argAddr, 8)) {
+		return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ERRNO_INVALID_ARGUMENT, "bad args");
+	}
+	const u32 pathListAddr = Memory::ReadUnchecked_U32(argAddr);
+	std::string path;
+	if (!pathListAddr || !ReadFatComponentPath(pathListAddr, &path)) {
+		return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ERRNO_INVALID_ARGUMENT, "bad path");
+	}
+	DEBUG_LOG(Log::sceIo, "devctl remove %s", path.c_str());
+	return sceIoRemove(path.c_str());
+}
+
+// sceIoDevctl("ms0:", 0x02435867): sceIoChstat with the path given as UTF-16 components (see
+// IoOpenFatSearch). The argument is { path list, SceIoStat *, bits }. From fatmsmod.prx (2.81,
+// 080043ac): FAT request 0x5F, which runs the handler in slot 15 of the driver's function table
+// (IoChstat). The 2.81 photo browser sends it after copying a file. 6.61's fatms.prx doesn't have it.
+static u32 IoChstatFatComponentPath(u32 argAddr, int argLen) {
+	if (argLen < 12 || !Memory::IsValid4AlignedRange(argAddr, 12)) {
+		return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ERRNO_INVALID_ARGUMENT, "bad args");
+	}
+	const u32 pathListAddr = Memory::ReadUnchecked_U32(argAddr);
+	const u32 statAddr = Memory::ReadUnchecked_U32(argAddr + 4);
+	const u32 bits = Memory::ReadUnchecked_U32(argAddr + 8);
+	std::string path;
+	if (!pathListAddr || !ReadFatComponentPath(pathListAddr, &path)) {
+		return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ERRNO_INVALID_ARGUMENT, "bad path");
+	}
+	if (!pspFileSystem.GetFileInfo(path).exists) {
+		return hleLogWarning(Log::sceIo, SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND, "%s not found", path.c_str());
+	}
+	DEBUG_LOG(Log::sceIo, "devctl chstat %s, bits %08x", path.c_str(), bits);
+	return sceIoChstat(path.c_str(), statAddr, bits);
 }
 
 // Case-insensitive, like FAT. Only * and ?.
@@ -3536,14 +3711,16 @@ int __IoIoctl(u32 id, u32 cmd, u32 indataPtr, u32 inlen, u32 outdataPtr, u32 out
 			u32_le whence;
 		};
 		if (Memory::IsValidRange(indataPtr, sizeof(SeekInfo)) && inlen >= 4) {
-			const auto seekInfo = PSPPointer<SeekInfo>::Create(indataPtr);
+			// Copied out: indataPtr need not be aligned, and a misaligned u64 read faults on 32-bit ARM.
+			SeekInfo seekInfo;
+			Memory::Memcpy(&seekInfo, indataPtr, sizeof(seekInfo), "IoctlSeek");
 			FileMove seek;
-			s64 newPos = __IoLseekDest(f, seekInfo->offset, seekInfo->whence, seek);
+			s64 newPos = __IoLseekDest(f, seekInfo.offset, seekInfo.whence, seek);
 			if (newPos < 0 || newPos > f->FileInfo().size) {
 				// Not allowed to seek past the end of the file with this API.
 				return SCE_KERNEL_ERROR_ERRNO_IO_ERROR;
 			}
-			pspFileSystem.SeekFile(f->handle, (s32)seekInfo->offset, seek);
+			pspFileSystem.SeekFile(f->handle, (s32)seekInfo.offset, seek);
 		} else {
 			return SCE_KERNEL_ERROR_ERRNO_INVALID_ARGUMENT;
 		}
@@ -3642,15 +3819,17 @@ int __IoIoctl(u32 id, u32 cmd, u32 indataPtr, u32 inlen, u32 outdataPtr, u32 out
 				u32_le unk;
 				u32_le whence;
 			};
-			const auto seekInfo = PSPPointer<SeekInfo>::Create(indataPtr);
+			// Copied out: indataPtr need not be aligned, and a misaligned u64 read faults on 32-bit ARM.
+			SeekInfo seekInfo;
+			Memory::Memcpy(&seekInfo, indataPtr, sizeof(seekInfo), "IoctlSeek");
 			FileMove seek;
-			s64 newPos = __IoLseekDest(f, seekInfo->offset, seekInfo->whence, seek);
+			s64 newPos = __IoLseekDest(f, seekInfo.offset, seekInfo.whence, seek);
 			// Position is in sectors, don't forget.
 			if (newPos < 0 || newPos > f->FileInfo().size) {
 				// Not allowed to seek past the end of the file with this API.
 				return SCE_KERNEL_ERROR_ERRNO_INVALID_FILE_SIZE;
 			}
-			pspFileSystem.SeekFile(f->handle, (s32)seekInfo->offset, seek);
+			pspFileSystem.SeekFile(f->handle, (s32)seekInfo.offset, seek);
 		} else {
 			return SCE_KERNEL_ERROR_ERRNO_INVALID_ARGUMENT;
 		}
