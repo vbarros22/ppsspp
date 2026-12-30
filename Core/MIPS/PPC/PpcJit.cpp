@@ -134,6 +134,20 @@ void PpcJitBackend::MapOperands(const IRInst &inst) {
 		load[n++] = true;
 	}
 
+	// One entry per register: an op like AddConst sp, sp, -16 names sp as a write-only dest and as a
+	// source, and it still has to be loaded.
+	for (int i = 0; i < n; i++) {
+		for (int j = i + 1; j < n; j++) {
+			if (regs[j] == regs[i]) {
+				load[i] = load[i] || load[j];
+				regs[j] = regs[n - 1];
+				load[j] = load[n - 1];
+				n--;
+				j--;
+			}
+		}
+	}
+
 	// Mark what's already mapped as in use by this op first, so nothing it needs is evicted.
 	for (int i = 0; i < n; i++) {
 		int h = CachedHost(regs[i]);
