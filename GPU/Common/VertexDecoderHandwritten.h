@@ -36,4 +36,13 @@ struct WiiUSkinLayout {
 typedef void (*WiiUVtxDecFunc)(const u8 *srcp, u8 *dstp, int count, const UVScale *uvScaleOffset);
 WiiUSkinLayout WiiUSkinLayoutFor(int wt, int nw, int tc, int col, int nrm, int pos);
 WiiUVtxDecFunc WiiUSkinDecoderFor(int wt, int nw, int tc, int col, int nrm, int pos, bool prescale);
+
+// Unskinned, not through mode, no morph, with UV: any tc (1-3), col (0, 4-7), nrm (0-3, or 4 for s8 normals expanded to
+// float) and pos (1-3). The same results as the steps.
+struct WiiUPlainLayout {
+	int tcoff, coloff, nrmoff, posoff, size;
+	int decC0off, decNrmoff, decNrmFmt, decPosoff, decStride;
+};
+WiiUPlainLayout WiiUPlainLayoutFor(int tc, int col, int nrm, int pos);
+WiiUVtxDecFunc WiiUPlainDecoderFor(int tc, int col, int nrm, int pos, bool prescale);
 #endif
