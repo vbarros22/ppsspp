@@ -310,6 +310,10 @@ public:
 	// Mutable decoder state
 	mutable const UVScale *prescaleUV_ = nullptr;
 	JittedVertexDecoder jitted_ = 0;
+#if PPSSPP_PLATFORM(WIIU)
+	// Checks of a handwritten decoder against the steps still to do (a test build's).
+	mutable int wiiuChecksLeft_ = 0;
+#endif
 	int32_t jittedSize_ = 0;
 
 	// "Immutable" state, set at startup

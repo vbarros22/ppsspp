@@ -467,6 +467,19 @@ struct BoundingBoxScalarResult {
 // made. So the positions of a chunk are first laid out as float bit patterns (or, for integers, the doubles they
 // convert exactly to) with integer instructions only, then read back as floats for the math, which is done in the
 // same order as the vector version, unfused, for the same rounding.
+// max(m, v), keeping m when v is NaN (or both are infinities of the same sign, which is the same).
+static inline float BBoxMax(float m, float v) {
+#if PPSSPP_ARCH(POWERPC)
+	float r;
+	const float d = v - m;
+	// fsel r, d, v, m: r = d >= 0 ? v : m, and m for a NaN d.
+	__asm__("fsel %0, %1, %2, %3" : "=f"(r) : "f"(d), "f"(v), "f"(m));
+	return r;
+#else
+	return v - m >= 0.0f ? v : m;
+#endif
+}
+
 #pragma GCC push_options
 #pragma GCC optimize("fp-contract=off")
 template<u32 posFmt, u32 idxFmt>
@@ -480,7 +493,8 @@ static void TestBoundingBoxScalar(const float *m, const void *vdata, const void 
 	const float m8 = m[8], m9 = m[9], m10 = m[10], m11 = m[11];
 	const float m12 = m[12], m13 = m[13], m14 = m[14], m15 = m[15];
 
-	bool inL = false, inR = false, inT = false, inB = false, inN = false, inF = false, outZ = false, behind = false;
+	bool inN = false, inF = false, outZ = false;
+	float maxL = -INFINITY, maxR = -INFINITY, maxT = -INFINITY, maxB = -INFINITY, maxNegZW = -INFINITY;
 	float minZ = FLT_MAX, maxZ = -FLT_MAX;
 
 	enum { CHUNK = 32 };
@@ -524,13 +538,17 @@ static void TestBoundingBoxScalar(const float *m, const void *vdata, const void 
 			const float z = (ox * m2 + oy * m6) + (oz * m10 + m14);
 			const float w = (ox * m3 + oy * m7) + (oz * m11 + m15);
 
-			inL |= x + w >= 0.0f;
-			inR |= w - x >= 0.0f;
-			inT |= y + w >= 0.0f;
-			inB |= w - y >= 0.0f;
+			// "Any vertex has v >= 0" is "the largest v is >= 0", NaNs left out. Kept as running maxima with fsel
+			// rather than as flags: a float compare turned into a bool takes an mfcr, which waits for everything
+			// before it to finish on this CPU, and there were several per vertex.
+			maxL = BBoxMax(maxL, x + w);
+			maxR = BBoxMax(maxR, w - x);
+			maxT = BBoxMax(maxT, y + w);
+			maxB = BBoxMax(maxB, w - y);
 			// Divisions are slow here (fdivs, ~18 cycles), so they're skipped where they can't change anything.
 			const float zw = z + w, wz = w - z;
-			const bool behindNear = zw < 0.0f;
+			// Any zw < 0 is the smallest zw < 0: the same as the largest -zw > 0.
+			maxNegZW = BBoxMax(maxNegZW, -zw);
 			if (w > 0.0f && zw >= 0.0f && wz >= 0.0f) {
 				// deltaZ is positive then: both distances are too.
 				inN = true;
@@ -539,13 +557,15 @@ static void TestBoundingBoxScalar(const float *m, const void *vdata, const void 
 				const float deltaZ = (1.0f / w) * 0.0000304f;
 				const float nearDist = zw + deltaZ;
 				const float farDist = wz + deltaZ;
-				inN |= nearDist >= 0.0f;
-				inF |= farDist >= 0.0f;
-				outZ |= nearDist < 0.0f || farDist < 0.0f;
+				if (nearDist >= 0.0f)
+					inN = true;
+				if (farDist >= 0.0f)
+					inF = true;
+				if (nearDist < 0.0f || farDist < 0.0f)
+					outZ = true;
 			}
-			behind |= behindNear;
 
-			if (!(depthClip && behindNear)) {
+			if (!(depthClip && zw < 0.0f)) {
 				const float num = vpZScale * z;
 				if (w > 0.0f) {
 					// round(num / w) can only pass minZ (a float) if num / w does, which the exact products of
@@ -570,6 +590,8 @@ static void TestBoundingBoxScalar(const float *m, const void *vdata, const void 
 		}
 	}
 
+	const bool inL = maxL >= 0.0f, inR = maxR >= 0.0f, inT = maxT >= 0.0f, inB = maxB >= 0.0f;
+	const bool behind = maxNegZW > 0.0f;
 	r->insideLeft = inL; r->insideRight = inR; r->insideTop = inT; r->insideBottom = inB;
 	r->insideNear = inN; r->insideFar = inF; r->anyOutsideZ = outZ; r->anyBehindNear = behind;
 	r->minProjZ = minZ;

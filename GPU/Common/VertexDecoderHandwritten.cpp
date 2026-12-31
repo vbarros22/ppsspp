@@ -1022,4 +1022,405 @@ WiiUVtxDecFunc WiiUSkinDecoderFor(int wt, int nw, int tc, int col, int nrm, int 
 	return nullptr;
 }
 
+
+// Unskinned formats. Like the skinned ones: the fields of a chunk of vertices unpacked with integer instructions first,
+// then converted, so no integer to float conversion waits on a store just made.
+WiiUPlainLayout WiiUPlainLayoutFor(int tc, int col, int nrm, int pos) {
+	static const int kSize[4] = { 0, 1, 2, 4 };
+	WiiUPlainLayout l{};
+	const int nsizeIn = nrm == 4 ? 1 : kSize[nrm];
+	const int tsize = kSize[tc];
+	int off = 0;
+	int biggest = tsize;
+	l.tcoff = off;
+	off += tsize * 2;
+	if (col) {
+		const int csize = col == 7 ? 4 : 2;
+		off = WiiUAlignUp(off, csize);
+		l.coloff = off;
+		off += csize;
+		biggest = std::max(biggest, csize);
+	}
+	if (nrm) {
+		off = WiiUAlignUp(off, nsizeIn);
+		l.nrmoff = off;
+		off += nsizeIn * 3;
+		biggest = std::max(biggest, nsizeIn);
+	}
+	const int psize = kSize[pos];
+	off = WiiUAlignUp(off, psize);
+	l.posoff = off;
+	off += psize * 3;
+	biggest = std::max(biggest, psize);
+	l.size = WiiUAlignUp(off, biggest);
+	int d = 8;
+	l.decC0off = col ? d : 0;
+	if (col)
+		d += 4;
+	l.decNrmoff = nrm ? d : 0;
+	l.decNrmFmt = 0;
+	if (nrm == 1) {
+		l.decNrmFmt = DEC_S8_3;
+		d += 4;
+	} else if (nrm == 2) {
+		l.decNrmFmt = DEC_S16_3;
+		d += 8;
+	} else if (nrm == 3 || nrm == 4) {
+		l.decNrmFmt = DEC_FLOAT_3;
+		d += 12;
+	}
+	l.decPosoff = d;
+	d += 12;
+	l.decStride = d;
+	return l;
+}
+
+// The float bits of v, or 0 for a NaN or an infinity (as CleanNaNInfs()).
+static inline u32 WiiUCleanFloatBits(u32 v) {
+	return (v & 0x7F800000) == 0x7F800000 ? 0 : v;
+}
+
+template <int TC, int COL, int NRM, int POS, bool prescale>
+static void DecodeWiiU_Plain(const u8 *srcp, u8 *dstp, int count, const UVScale *uvScaleOffset) {
+	static const WiiUPlainLayout L = WiiUPlainLayoutFor(TC, COL, NRM, POS);
+	const UVScale uv = *uvScaleOffset;
+	const float tcScale = TC == 1 ? (1.0f / 128.0f) : (g_DoubleTextureCoordinates ? (1.0f / 16384.0f) : (1.0f / 32768.0f));
+	const float pScale = POS == 1 ? (1.0f / 128.0f) : (1.0f / 32768.0f);
+	// Per vertex: 2 UV, 3 normal (only for s8 expanded to float), 3 position.
+	enum { CHUNK = 16, FIELDS = 8 };
+	u32 fbits[CHUNK * FIELDS];
+	u64 dbits[CHUNK * FIELDS];
+	bool fullAlpha = true;
+
+	for (int base = 0; base < count; base += CHUNK) {
+		const int n = std::min((int)CHUNK, count - base);
+		for (int k = 0; k < n; k++) {
+			const u8 *src = srcp + (base + k) * L.size;
+			u8 *dst = dstp + (base + k) * L.decStride;
+			u32 *fb = &fbits[k * FIELDS];
+			u64 *db = &dbits[k * FIELDS];
+			WiiUReadField<TC, false>(src + L.tcoff, 0, &fb[0], &db[0]);
+			WiiUReadField<TC, false>(src + L.tcoff, 1, &fb[1], &db[1]);
+			if (COL == 7) {
+				const u8 *c = src + L.coloff;
+				if (c[3] != 255)
+					fullAlpha = false;
+				memcpy(dst + L.decC0off, c, 4);
+			} else if (COL != 0) {
+				const u16 c = *(const u16_le *)(src + L.coloff);
+				u32 rgba;
+				if (COL == 4) {
+					rgba = RGB565ToRGBA8888(c);
+				} else if (COL == 5) {
+					if (!(c >> 15))
+						fullAlpha = false;
+					rgba = RGBA5551ToRGBA8888(c);
+				} else {
+					if ((c >> 12) != 0xF)
+						fullAlpha = false;
+					rgba = RGBA4444ToRGBA8888(c);
+				}
+				*(u32_le *)(dst + L.decC0off) = rgba;
+			}
+			if (NRM == 1) {
+				const s8 *sv = (const s8 *)(src + L.nrmoff);
+				s8 *out = (s8 *)(dst + L.decNrmoff);
+				out[0] = sv[0];
+				out[1] = sv[1];
+				out[2] = sv[2];
+				out[3] = 0;
+			} else if (NRM == 2) {
+				const s16_le *sv = (const s16_le *)(src + L.nrmoff);
+				s16 *out = (s16 *)(dst + L.decNrmoff);
+				out[0] = sv[0];
+				out[1] = sv[1];
+				out[2] = sv[2];
+				out[3] = 0;
+			} else if (NRM == 3) {
+				const u32_le *fv = (const u32_le *)(src + L.nrmoff);
+				u32 *out = (u32 *)(dst + L.decNrmoff);
+				out[0] = fv[0];
+				out[1] = fv[1];
+				out[2] = fv[2];
+			} else if (NRM == 4) {
+				for (int c = 0; c < 3; c++)
+					WiiUReadField<1, true>(src + L.nrmoff, c, &fb[2 + c], &db[2 + c]);
+			}
+			if (POS == 3) {
+				const u32_le *pv = (const u32_le *)(src + L.posoff);
+				u32 *out = (u32 *)(dst + L.decPosoff);
+				out[0] = WiiUCleanFloatBits(pv[0]);
+				out[1] = WiiUCleanFloatBits(pv[1]);
+				out[2] = WiiUCleanFloatBits(pv[2]);
+			} else {
+				for (int c = 0; c < 3; c++)
+					WiiUReadField<POS, true>(src + L.posoff, c, &fb[5 + c], &db[5 + c]);
+			}
+		}
+		for (int k = 0; k < n; k++) {
+			u8 *dst = dstp + (base + k) * L.decStride;
+			const u32 *fb = &fbits[k * FIELDS];
+			const u64 *db = &dbits[k * FIELDS];
+			float *uvOut = (float *)dst;
+			const float u = WiiUFieldValue<TC>(fb[0], db[0], tcScale);
+			const float v = WiiUFieldValue<TC>(fb[1], db[1], tcScale);
+			uvOut[0] = prescale ? PrescaleUV(u, uv.uScale, uv.uOff) : u;
+			uvOut[1] = prescale ? PrescaleUV(v, uv.vScale, uv.vOff) : v;
+			if (NRM == 4) {
+				float *out = (float *)(dst + L.decNrmoff);
+				for (int c = 0; c < 3; c++)
+					out[c] = WiiUFieldValue<1>(fb[2 + c], db[2 + c], 1.0f / 128.0f);
+			}
+			if (POS != 3) {
+				float *out = (float *)(dst + L.decPosoff);
+				for (int c = 0; c < 3; c++)
+					out[c] = WiiUFieldValue<POS>(fb[5 + c], db[5 + c], pScale);
+			}
+		}
+	}
+	if (!fullAlpha)
+		gstate_c.vertexFullAlpha = false;
+}
+
+struct WiiUPlainEntry {
+	int tc, col, nrm, pos;
+	WiiUVtxDecFunc funcs[2];
+};
+
+static const WiiUPlainEntry g_wiiuPlain[] = {
+	{ 1, 0, 0, 1, &DecodeWiiU_Plain<1, 0, 0, 1, true>, &DecodeWiiU_Plain<1, 0, 0, 1, false> },
+	{ 1, 0, 0, 2, &DecodeWiiU_Plain<1, 0, 0, 2, true>, &DecodeWiiU_Plain<1, 0, 0, 2, false> },
+	{ 1, 0, 0, 3, &DecodeWiiU_Plain<1, 0, 0, 3, true>, &DecodeWiiU_Plain<1, 0, 0, 3, false> },
+	{ 1, 0, 1, 1, &DecodeWiiU_Plain<1, 0, 1, 1, true>, &DecodeWiiU_Plain<1, 0, 1, 1, false> },
+	{ 1, 0, 1, 2, &DecodeWiiU_Plain<1, 0, 1, 2, true>, &DecodeWiiU_Plain<1, 0, 1, 2, false> },
+	{ 1, 0, 1, 3, &DecodeWiiU_Plain<1, 0, 1, 3, true>, &DecodeWiiU_Plain<1, 0, 1, 3, false> },
+	{ 1, 0, 2, 1, &DecodeWiiU_Plain<1, 0, 2, 1, true>, &DecodeWiiU_Plain<1, 0, 2, 1, false> },
+	{ 1, 0, 2, 2, &DecodeWiiU_Plain<1, 0, 2, 2, true>, &DecodeWiiU_Plain<1, 0, 2, 2, false> },
+	{ 1, 0, 2, 3, &DecodeWiiU_Plain<1, 0, 2, 3, true>, &DecodeWiiU_Plain<1, 0, 2, 3, false> },
+	{ 1, 0, 3, 1, &DecodeWiiU_Plain<1, 0, 3, 1, true>, &DecodeWiiU_Plain<1, 0, 3, 1, false> },
+	{ 1, 0, 3, 2, &DecodeWiiU_Plain<1, 0, 3, 2, true>, &DecodeWiiU_Plain<1, 0, 3, 2, false> },
+	{ 1, 0, 3, 3, &DecodeWiiU_Plain<1, 0, 3, 3, true>, &DecodeWiiU_Plain<1, 0, 3, 3, false> },
+	{ 1, 0, 4, 1, &DecodeWiiU_Plain<1, 0, 4, 1, true>, &DecodeWiiU_Plain<1, 0, 4, 1, false> },
+	{ 1, 0, 4, 2, &DecodeWiiU_Plain<1, 0, 4, 2, true>, &DecodeWiiU_Plain<1, 0, 4, 2, false> },
+	{ 1, 0, 4, 3, &DecodeWiiU_Plain<1, 0, 4, 3, true>, &DecodeWiiU_Plain<1, 0, 4, 3, false> },
+	{ 1, 4, 0, 1, &DecodeWiiU_Plain<1, 4, 0, 1, true>, &DecodeWiiU_Plain<1, 4, 0, 1, false> },
+	{ 1, 4, 0, 2, &DecodeWiiU_Plain<1, 4, 0, 2, true>, &DecodeWiiU_Plain<1, 4, 0, 2, false> },
+	{ 1, 4, 0, 3, &DecodeWiiU_Plain<1, 4, 0, 3, true>, &DecodeWiiU_Plain<1, 4, 0, 3, false> },
+	{ 1, 4, 1, 1, &DecodeWiiU_Plain<1, 4, 1, 1, true>, &DecodeWiiU_Plain<1, 4, 1, 1, false> },
+	{ 1, 4, 1, 2, &DecodeWiiU_Plain<1, 4, 1, 2, true>, &DecodeWiiU_Plain<1, 4, 1, 2, false> },
+	{ 1, 4, 1, 3, &DecodeWiiU_Plain<1, 4, 1, 3, true>, &DecodeWiiU_Plain<1, 4, 1, 3, false> },
+	{ 1, 4, 2, 1, &DecodeWiiU_Plain<1, 4, 2, 1, true>, &DecodeWiiU_Plain<1, 4, 2, 1, false> },
+	{ 1, 4, 2, 2, &DecodeWiiU_Plain<1, 4, 2, 2, true>, &DecodeWiiU_Plain<1, 4, 2, 2, false> },
+	{ 1, 4, 2, 3, &DecodeWiiU_Plain<1, 4, 2, 3, true>, &DecodeWiiU_Plain<1, 4, 2, 3, false> },
+	{ 1, 4, 3, 1, &DecodeWiiU_Plain<1, 4, 3, 1, true>, &DecodeWiiU_Plain<1, 4, 3, 1, false> },
+	{ 1, 4, 3, 2, &DecodeWiiU_Plain<1, 4, 3, 2, true>, &DecodeWiiU_Plain<1, 4, 3, 2, false> },
+	{ 1, 4, 3, 3, &DecodeWiiU_Plain<1, 4, 3, 3, true>, &DecodeWiiU_Plain<1, 4, 3, 3, false> },
+	{ 1, 4, 4, 1, &DecodeWiiU_Plain<1, 4, 4, 1, true>, &DecodeWiiU_Plain<1, 4, 4, 1, false> },
+	{ 1, 4, 4, 2, &DecodeWiiU_Plain<1, 4, 4, 2, true>, &DecodeWiiU_Plain<1, 4, 4, 2, false> },
+	{ 1, 4, 4, 3, &DecodeWiiU_Plain<1, 4, 4, 3, true>, &DecodeWiiU_Plain<1, 4, 4, 3, false> },
+	{ 1, 5, 0, 1, &DecodeWiiU_Plain<1, 5, 0, 1, true>, &DecodeWiiU_Plain<1, 5, 0, 1, false> },
+	{ 1, 5, 0, 2, &DecodeWiiU_Plain<1, 5, 0, 2, true>, &DecodeWiiU_Plain<1, 5, 0, 2, false> },
+	{ 1, 5, 0, 3, &DecodeWiiU_Plain<1, 5, 0, 3, true>, &DecodeWiiU_Plain<1, 5, 0, 3, false> },
+	{ 1, 5, 1, 1, &DecodeWiiU_Plain<1, 5, 1, 1, true>, &DecodeWiiU_Plain<1, 5, 1, 1, false> },
+	{ 1, 5, 1, 2, &DecodeWiiU_Plain<1, 5, 1, 2, true>, &DecodeWiiU_Plain<1, 5, 1, 2, false> },
+	{ 1, 5, 1, 3, &DecodeWiiU_Plain<1, 5, 1, 3, true>, &DecodeWiiU_Plain<1, 5, 1, 3, false> },
+	{ 1, 5, 2, 1, &DecodeWiiU_Plain<1, 5, 2, 1, true>, &DecodeWiiU_Plain<1, 5, 2, 1, false> },
+	{ 1, 5, 2, 2, &DecodeWiiU_Plain<1, 5, 2, 2, true>, &DecodeWiiU_Plain<1, 5, 2, 2, false> },
+	{ 1, 5, 2, 3, &DecodeWiiU_Plain<1, 5, 2, 3, true>, &DecodeWiiU_Plain<1, 5, 2, 3, false> },
+	{ 1, 5, 3, 1, &DecodeWiiU_Plain<1, 5, 3, 1, true>, &DecodeWiiU_Plain<1, 5, 3, 1, false> },
+	{ 1, 5, 3, 2, &DecodeWiiU_Plain<1, 5, 3, 2, true>, &DecodeWiiU_Plain<1, 5, 3, 2, false> },
+	{ 1, 5, 3, 3, &DecodeWiiU_Plain<1, 5, 3, 3, true>, &DecodeWiiU_Plain<1, 5, 3, 3, false> },
+	{ 1, 5, 4, 1, &DecodeWiiU_Plain<1, 5, 4, 1, true>, &DecodeWiiU_Plain<1, 5, 4, 1, false> },
+	{ 1, 5, 4, 2, &DecodeWiiU_Plain<1, 5, 4, 2, true>, &DecodeWiiU_Plain<1, 5, 4, 2, false> },
+	{ 1, 5, 4, 3, &DecodeWiiU_Plain<1, 5, 4, 3, true>, &DecodeWiiU_Plain<1, 5, 4, 3, false> },
+	{ 1, 6, 0, 1, &DecodeWiiU_Plain<1, 6, 0, 1, true>, &DecodeWiiU_Plain<1, 6, 0, 1, false> },
+	{ 1, 6, 0, 2, &DecodeWiiU_Plain<1, 6, 0, 2, true>, &DecodeWiiU_Plain<1, 6, 0, 2, false> },
+	{ 1, 6, 0, 3, &DecodeWiiU_Plain<1, 6, 0, 3, true>, &DecodeWiiU_Plain<1, 6, 0, 3, false> },
+	{ 1, 6, 1, 1, &DecodeWiiU_Plain<1, 6, 1, 1, true>, &DecodeWiiU_Plain<1, 6, 1, 1, false> },
+	{ 1, 6, 1, 2, &DecodeWiiU_Plain<1, 6, 1, 2, true>, &DecodeWiiU_Plain<1, 6, 1, 2, false> },
+	{ 1, 6, 1, 3, &DecodeWiiU_Plain<1, 6, 1, 3, true>, &DecodeWiiU_Plain<1, 6, 1, 3, false> },
+	{ 1, 6, 2, 1, &DecodeWiiU_Plain<1, 6, 2, 1, true>, &DecodeWiiU_Plain<1, 6, 2, 1, false> },
+	{ 1, 6, 2, 2, &DecodeWiiU_Plain<1, 6, 2, 2, true>, &DecodeWiiU_Plain<1, 6, 2, 2, false> },
+	{ 1, 6, 2, 3, &DecodeWiiU_Plain<1, 6, 2, 3, true>, &DecodeWiiU_Plain<1, 6, 2, 3, false> },
+	{ 1, 6, 3, 1, &DecodeWiiU_Plain<1, 6, 3, 1, true>, &DecodeWiiU_Plain<1, 6, 3, 1, false> },
+	{ 1, 6, 3, 2, &DecodeWiiU_Plain<1, 6, 3, 2, true>, &DecodeWiiU_Plain<1, 6, 3, 2, false> },
+	{ 1, 6, 3, 3, &DecodeWiiU_Plain<1, 6, 3, 3, true>, &DecodeWiiU_Plain<1, 6, 3, 3, false> },
+	{ 1, 6, 4, 1, &DecodeWiiU_Plain<1, 6, 4, 1, true>, &DecodeWiiU_Plain<1, 6, 4, 1, false> },
+	{ 1, 6, 4, 2, &DecodeWiiU_Plain<1, 6, 4, 2, true>, &DecodeWiiU_Plain<1, 6, 4, 2, false> },
+	{ 1, 6, 4, 3, &DecodeWiiU_Plain<1, 6, 4, 3, true>, &DecodeWiiU_Plain<1, 6, 4, 3, false> },
+	{ 1, 7, 0, 1, &DecodeWiiU_Plain<1, 7, 0, 1, true>, &DecodeWiiU_Plain<1, 7, 0, 1, false> },
+	{ 1, 7, 0, 2, &DecodeWiiU_Plain<1, 7, 0, 2, true>, &DecodeWiiU_Plain<1, 7, 0, 2, false> },
+	{ 1, 7, 0, 3, &DecodeWiiU_Plain<1, 7, 0, 3, true>, &DecodeWiiU_Plain<1, 7, 0, 3, false> },
+	{ 1, 7, 1, 1, &DecodeWiiU_Plain<1, 7, 1, 1, true>, &DecodeWiiU_Plain<1, 7, 1, 1, false> },
+	{ 1, 7, 1, 2, &DecodeWiiU_Plain<1, 7, 1, 2, true>, &DecodeWiiU_Plain<1, 7, 1, 2, false> },
+	{ 1, 7, 1, 3, &DecodeWiiU_Plain<1, 7, 1, 3, true>, &DecodeWiiU_Plain<1, 7, 1, 3, false> },
+	{ 1, 7, 2, 1, &DecodeWiiU_Plain<1, 7, 2, 1, true>, &DecodeWiiU_Plain<1, 7, 2, 1, false> },
+	{ 1, 7, 2, 2, &DecodeWiiU_Plain<1, 7, 2, 2, true>, &DecodeWiiU_Plain<1, 7, 2, 2, false> },
+	{ 1, 7, 2, 3, &DecodeWiiU_Plain<1, 7, 2, 3, true>, &DecodeWiiU_Plain<1, 7, 2, 3, false> },
+	{ 1, 7, 3, 1, &DecodeWiiU_Plain<1, 7, 3, 1, true>, &DecodeWiiU_Plain<1, 7, 3, 1, false> },
+	{ 1, 7, 3, 2, &DecodeWiiU_Plain<1, 7, 3, 2, true>, &DecodeWiiU_Plain<1, 7, 3, 2, false> },
+	{ 1, 7, 3, 3, &DecodeWiiU_Plain<1, 7, 3, 3, true>, &DecodeWiiU_Plain<1, 7, 3, 3, false> },
+	{ 1, 7, 4, 1, &DecodeWiiU_Plain<1, 7, 4, 1, true>, &DecodeWiiU_Plain<1, 7, 4, 1, false> },
+	{ 1, 7, 4, 2, &DecodeWiiU_Plain<1, 7, 4, 2, true>, &DecodeWiiU_Plain<1, 7, 4, 2, false> },
+	{ 1, 7, 4, 3, &DecodeWiiU_Plain<1, 7, 4, 3, true>, &DecodeWiiU_Plain<1, 7, 4, 3, false> },
+	{ 2, 0, 0, 1, &DecodeWiiU_Plain<2, 0, 0, 1, true>, &DecodeWiiU_Plain<2, 0, 0, 1, false> },
+	{ 2, 0, 0, 2, &DecodeWiiU_Plain<2, 0, 0, 2, true>, &DecodeWiiU_Plain<2, 0, 0, 2, false> },
+	{ 2, 0, 0, 3, &DecodeWiiU_Plain<2, 0, 0, 3, true>, &DecodeWiiU_Plain<2, 0, 0, 3, false> },
+	{ 2, 0, 1, 1, &DecodeWiiU_Plain<2, 0, 1, 1, true>, &DecodeWiiU_Plain<2, 0, 1, 1, false> },
+	{ 2, 0, 1, 2, &DecodeWiiU_Plain<2, 0, 1, 2, true>, &DecodeWiiU_Plain<2, 0, 1, 2, false> },
+	{ 2, 0, 1, 3, &DecodeWiiU_Plain<2, 0, 1, 3, true>, &DecodeWiiU_Plain<2, 0, 1, 3, false> },
+	{ 2, 0, 2, 1, &DecodeWiiU_Plain<2, 0, 2, 1, true>, &DecodeWiiU_Plain<2, 0, 2, 1, false> },
+	{ 2, 0, 2, 2, &DecodeWiiU_Plain<2, 0, 2, 2, true>, &DecodeWiiU_Plain<2, 0, 2, 2, false> },
+	{ 2, 0, 2, 3, &DecodeWiiU_Plain<2, 0, 2, 3, true>, &DecodeWiiU_Plain<2, 0, 2, 3, false> },
+	{ 2, 0, 3, 1, &DecodeWiiU_Plain<2, 0, 3, 1, true>, &DecodeWiiU_Plain<2, 0, 3, 1, false> },
+	{ 2, 0, 3, 2, &DecodeWiiU_Plain<2, 0, 3, 2, true>, &DecodeWiiU_Plain<2, 0, 3, 2, false> },
+	{ 2, 0, 3, 3, &DecodeWiiU_Plain<2, 0, 3, 3, true>, &DecodeWiiU_Plain<2, 0, 3, 3, false> },
+	{ 2, 0, 4, 1, &DecodeWiiU_Plain<2, 0, 4, 1, true>, &DecodeWiiU_Plain<2, 0, 4, 1, false> },
+	{ 2, 0, 4, 2, &DecodeWiiU_Plain<2, 0, 4, 2, true>, &DecodeWiiU_Plain<2, 0, 4, 2, false> },
+	{ 2, 0, 4, 3, &DecodeWiiU_Plain<2, 0, 4, 3, true>, &DecodeWiiU_Plain<2, 0, 4, 3, false> },
+	{ 2, 4, 0, 1, &DecodeWiiU_Plain<2, 4, 0, 1, true>, &DecodeWiiU_Plain<2, 4, 0, 1, false> },
+	{ 2, 4, 0, 2, &DecodeWiiU_Plain<2, 4, 0, 2, true>, &DecodeWiiU_Plain<2, 4, 0, 2, false> },
+	{ 2, 4, 0, 3, &DecodeWiiU_Plain<2, 4, 0, 3, true>, &DecodeWiiU_Plain<2, 4, 0, 3, false> },
+	{ 2, 4, 1, 1, &DecodeWiiU_Plain<2, 4, 1, 1, true>, &DecodeWiiU_Plain<2, 4, 1, 1, false> },
+	{ 2, 4, 1, 2, &DecodeWiiU_Plain<2, 4, 1, 2, true>, &DecodeWiiU_Plain<2, 4, 1, 2, false> },
+	{ 2, 4, 1, 3, &DecodeWiiU_Plain<2, 4, 1, 3, true>, &DecodeWiiU_Plain<2, 4, 1, 3, false> },
+	{ 2, 4, 2, 1, &DecodeWiiU_Plain<2, 4, 2, 1, true>, &DecodeWiiU_Plain<2, 4, 2, 1, false> },
+	{ 2, 4, 2, 2, &DecodeWiiU_Plain<2, 4, 2, 2, true>, &DecodeWiiU_Plain<2, 4, 2, 2, false> },
+	{ 2, 4, 2, 3, &DecodeWiiU_Plain<2, 4, 2, 3, true>, &DecodeWiiU_Plain<2, 4, 2, 3, false> },
+	{ 2, 4, 3, 1, &DecodeWiiU_Plain<2, 4, 3, 1, true>, &DecodeWiiU_Plain<2, 4, 3, 1, false> },
+	{ 2, 4, 3, 2, &DecodeWiiU_Plain<2, 4, 3, 2, true>, &DecodeWiiU_Plain<2, 4, 3, 2, false> },
+	{ 2, 4, 3, 3, &DecodeWiiU_Plain<2, 4, 3, 3, true>, &DecodeWiiU_Plain<2, 4, 3, 3, false> },
+	{ 2, 4, 4, 1, &DecodeWiiU_Plain<2, 4, 4, 1, true>, &DecodeWiiU_Plain<2, 4, 4, 1, false> },
+	{ 2, 4, 4, 2, &DecodeWiiU_Plain<2, 4, 4, 2, true>, &DecodeWiiU_Plain<2, 4, 4, 2, false> },
+	{ 2, 4, 4, 3, &DecodeWiiU_Plain<2, 4, 4, 3, true>, &DecodeWiiU_Plain<2, 4, 4, 3, false> },
+	{ 2, 5, 0, 1, &DecodeWiiU_Plain<2, 5, 0, 1, true>, &DecodeWiiU_Plain<2, 5, 0, 1, false> },
+	{ 2, 5, 0, 2, &DecodeWiiU_Plain<2, 5, 0, 2, true>, &DecodeWiiU_Plain<2, 5, 0, 2, false> },
+	{ 2, 5, 0, 3, &DecodeWiiU_Plain<2, 5, 0, 3, true>, &DecodeWiiU_Plain<2, 5, 0, 3, false> },
+	{ 2, 5, 1, 1, &DecodeWiiU_Plain<2, 5, 1, 1, true>, &DecodeWiiU_Plain<2, 5, 1, 1, false> },
+	{ 2, 5, 1, 2, &DecodeWiiU_Plain<2, 5, 1, 2, true>, &DecodeWiiU_Plain<2, 5, 1, 2, false> },
+	{ 2, 5, 1, 3, &DecodeWiiU_Plain<2, 5, 1, 3, true>, &DecodeWiiU_Plain<2, 5, 1, 3, false> },
+	{ 2, 5, 2, 1, &DecodeWiiU_Plain<2, 5, 2, 1, true>, &DecodeWiiU_Plain<2, 5, 2, 1, false> },
+	{ 2, 5, 2, 2, &DecodeWiiU_Plain<2, 5, 2, 2, true>, &DecodeWiiU_Plain<2, 5, 2, 2, false> },
+	{ 2, 5, 2, 3, &DecodeWiiU_Plain<2, 5, 2, 3, true>, &DecodeWiiU_Plain<2, 5, 2, 3, false> },
+	{ 2, 5, 3, 1, &DecodeWiiU_Plain<2, 5, 3, 1, true>, &DecodeWiiU_Plain<2, 5, 3, 1, false> },
+	{ 2, 5, 3, 2, &DecodeWiiU_Plain<2, 5, 3, 2, true>, &DecodeWiiU_Plain<2, 5, 3, 2, false> },
+	{ 2, 5, 3, 3, &DecodeWiiU_Plain<2, 5, 3, 3, true>, &DecodeWiiU_Plain<2, 5, 3, 3, false> },
+	{ 2, 5, 4, 1, &DecodeWiiU_Plain<2, 5, 4, 1, true>, &DecodeWiiU_Plain<2, 5, 4, 1, false> },
+	{ 2, 5, 4, 2, &DecodeWiiU_Plain<2, 5, 4, 2, true>, &DecodeWiiU_Plain<2, 5, 4, 2, false> },
+	{ 2, 5, 4, 3, &DecodeWiiU_Plain<2, 5, 4, 3, true>, &DecodeWiiU_Plain<2, 5, 4, 3, false> },
+	{ 2, 6, 0, 1, &DecodeWiiU_Plain<2, 6, 0, 1, true>, &DecodeWiiU_Plain<2, 6, 0, 1, false> },
+	{ 2, 6, 0, 2, &DecodeWiiU_Plain<2, 6, 0, 2, true>, &DecodeWiiU_Plain<2, 6, 0, 2, false> },
+	{ 2, 6, 0, 3, &DecodeWiiU_Plain<2, 6, 0, 3, true>, &DecodeWiiU_Plain<2, 6, 0, 3, false> },
+	{ 2, 6, 1, 1, &DecodeWiiU_Plain<2, 6, 1, 1, true>, &DecodeWiiU_Plain<2, 6, 1, 1, false> },
+	{ 2, 6, 1, 2, &DecodeWiiU_Plain<2, 6, 1, 2, true>, &DecodeWiiU_Plain<2, 6, 1, 2, false> },
+	{ 2, 6, 1, 3, &DecodeWiiU_Plain<2, 6, 1, 3, true>, &DecodeWiiU_Plain<2, 6, 1, 3, false> },
+	{ 2, 6, 2, 1, &DecodeWiiU_Plain<2, 6, 2, 1, true>, &DecodeWiiU_Plain<2, 6, 2, 1, false> },
+	{ 2, 6, 2, 2, &DecodeWiiU_Plain<2, 6, 2, 2, true>, &DecodeWiiU_Plain<2, 6, 2, 2, false> },
+	{ 2, 6, 2, 3, &DecodeWiiU_Plain<2, 6, 2, 3, true>, &DecodeWiiU_Plain<2, 6, 2, 3, false> },
+	{ 2, 6, 3, 1, &DecodeWiiU_Plain<2, 6, 3, 1, true>, &DecodeWiiU_Plain<2, 6, 3, 1, false> },
+	{ 2, 6, 3, 2, &DecodeWiiU_Plain<2, 6, 3, 2, true>, &DecodeWiiU_Plain<2, 6, 3, 2, false> },
+	{ 2, 6, 3, 3, &DecodeWiiU_Plain<2, 6, 3, 3, true>, &DecodeWiiU_Plain<2, 6, 3, 3, false> },
+	{ 2, 6, 4, 1, &DecodeWiiU_Plain<2, 6, 4, 1, true>, &DecodeWiiU_Plain<2, 6, 4, 1, false> },
+	{ 2, 6, 4, 2, &DecodeWiiU_Plain<2, 6, 4, 2, true>, &DecodeWiiU_Plain<2, 6, 4, 2, false> },
+	{ 2, 6, 4, 3, &DecodeWiiU_Plain<2, 6, 4, 3, true>, &DecodeWiiU_Plain<2, 6, 4, 3, false> },
+	{ 2, 7, 0, 1, &DecodeWiiU_Plain<2, 7, 0, 1, true>, &DecodeWiiU_Plain<2, 7, 0, 1, false> },
+	{ 2, 7, 0, 2, &DecodeWiiU_Plain<2, 7, 0, 2, true>, &DecodeWiiU_Plain<2, 7, 0, 2, false> },
+	{ 2, 7, 0, 3, &DecodeWiiU_Plain<2, 7, 0, 3, true>, &DecodeWiiU_Plain<2, 7, 0, 3, false> },
+	{ 2, 7, 1, 1, &DecodeWiiU_Plain<2, 7, 1, 1, true>, &DecodeWiiU_Plain<2, 7, 1, 1, false> },
+	{ 2, 7, 1, 2, &DecodeWiiU_Plain<2, 7, 1, 2, true>, &DecodeWiiU_Plain<2, 7, 1, 2, false> },
+	{ 2, 7, 1, 3, &DecodeWiiU_Plain<2, 7, 1, 3, true>, &DecodeWiiU_Plain<2, 7, 1, 3, false> },
+	{ 2, 7, 2, 1, &DecodeWiiU_Plain<2, 7, 2, 1, true>, &DecodeWiiU_Plain<2, 7, 2, 1, false> },
+	{ 2, 7, 2, 2, &DecodeWiiU_Plain<2, 7, 2, 2, true>, &DecodeWiiU_Plain<2, 7, 2, 2, false> },
+	{ 2, 7, 2, 3, &DecodeWiiU_Plain<2, 7, 2, 3, true>, &DecodeWiiU_Plain<2, 7, 2, 3, false> },
+	{ 2, 7, 3, 1, &DecodeWiiU_Plain<2, 7, 3, 1, true>, &DecodeWiiU_Plain<2, 7, 3, 1, false> },
+	{ 2, 7, 3, 2, &DecodeWiiU_Plain<2, 7, 3, 2, true>, &DecodeWiiU_Plain<2, 7, 3, 2, false> },
+	{ 2, 7, 3, 3, &DecodeWiiU_Plain<2, 7, 3, 3, true>, &DecodeWiiU_Plain<2, 7, 3, 3, false> },
+	{ 2, 7, 4, 1, &DecodeWiiU_Plain<2, 7, 4, 1, true>, &DecodeWiiU_Plain<2, 7, 4, 1, false> },
+	{ 2, 7, 4, 2, &DecodeWiiU_Plain<2, 7, 4, 2, true>, &DecodeWiiU_Plain<2, 7, 4, 2, false> },
+	{ 2, 7, 4, 3, &DecodeWiiU_Plain<2, 7, 4, 3, true>, &DecodeWiiU_Plain<2, 7, 4, 3, false> },
+	{ 3, 0, 0, 1, &DecodeWiiU_Plain<3, 0, 0, 1, true>, &DecodeWiiU_Plain<3, 0, 0, 1, false> },
+	{ 3, 0, 0, 2, &DecodeWiiU_Plain<3, 0, 0, 2, true>, &DecodeWiiU_Plain<3, 0, 0, 2, false> },
+	{ 3, 0, 0, 3, &DecodeWiiU_Plain<3, 0, 0, 3, true>, &DecodeWiiU_Plain<3, 0, 0, 3, false> },
+	{ 3, 0, 1, 1, &DecodeWiiU_Plain<3, 0, 1, 1, true>, &DecodeWiiU_Plain<3, 0, 1, 1, false> },
+	{ 3, 0, 1, 2, &DecodeWiiU_Plain<3, 0, 1, 2, true>, &DecodeWiiU_Plain<3, 0, 1, 2, false> },
+	{ 3, 0, 1, 3, &DecodeWiiU_Plain<3, 0, 1, 3, true>, &DecodeWiiU_Plain<3, 0, 1, 3, false> },
+	{ 3, 0, 2, 1, &DecodeWiiU_Plain<3, 0, 2, 1, true>, &DecodeWiiU_Plain<3, 0, 2, 1, false> },
+	{ 3, 0, 2, 2, &DecodeWiiU_Plain<3, 0, 2, 2, true>, &DecodeWiiU_Plain<3, 0, 2, 2, false> },
+	{ 3, 0, 2, 3, &DecodeWiiU_Plain<3, 0, 2, 3, true>, &DecodeWiiU_Plain<3, 0, 2, 3, false> },
+	{ 3, 0, 3, 1, &DecodeWiiU_Plain<3, 0, 3, 1, true>, &DecodeWiiU_Plain<3, 0, 3, 1, false> },
+	{ 3, 0, 3, 2, &DecodeWiiU_Plain<3, 0, 3, 2, true>, &DecodeWiiU_Plain<3, 0, 3, 2, false> },
+	{ 3, 0, 3, 3, &DecodeWiiU_Plain<3, 0, 3, 3, true>, &DecodeWiiU_Plain<3, 0, 3, 3, false> },
+	{ 3, 0, 4, 1, &DecodeWiiU_Plain<3, 0, 4, 1, true>, &DecodeWiiU_Plain<3, 0, 4, 1, false> },
+	{ 3, 0, 4, 2, &DecodeWiiU_Plain<3, 0, 4, 2, true>, &DecodeWiiU_Plain<3, 0, 4, 2, false> },
+	{ 3, 0, 4, 3, &DecodeWiiU_Plain<3, 0, 4, 3, true>, &DecodeWiiU_Plain<3, 0, 4, 3, false> },
+	{ 3, 4, 0, 1, &DecodeWiiU_Plain<3, 4, 0, 1, true>, &DecodeWiiU_Plain<3, 4, 0, 1, false> },
+	{ 3, 4, 0, 2, &DecodeWiiU_Plain<3, 4, 0, 2, true>, &DecodeWiiU_Plain<3, 4, 0, 2, false> },
+	{ 3, 4, 0, 3, &DecodeWiiU_Plain<3, 4, 0, 3, true>, &DecodeWiiU_Plain<3, 4, 0, 3, false> },
+	{ 3, 4, 1, 1, &DecodeWiiU_Plain<3, 4, 1, 1, true>, &DecodeWiiU_Plain<3, 4, 1, 1, false> },
+	{ 3, 4, 1, 2, &DecodeWiiU_Plain<3, 4, 1, 2, true>, &DecodeWiiU_Plain<3, 4, 1, 2, false> },
+	{ 3, 4, 1, 3, &DecodeWiiU_Plain<3, 4, 1, 3, true>, &DecodeWiiU_Plain<3, 4, 1, 3, false> },
+	{ 3, 4, 2, 1, &DecodeWiiU_Plain<3, 4, 2, 1, true>, &DecodeWiiU_Plain<3, 4, 2, 1, false> },
+	{ 3, 4, 2, 2, &DecodeWiiU_Plain<3, 4, 2, 2, true>, &DecodeWiiU_Plain<3, 4, 2, 2, false> },
+	{ 3, 4, 2, 3, &DecodeWiiU_Plain<3, 4, 2, 3, true>, &DecodeWiiU_Plain<3, 4, 2, 3, false> },
+	{ 3, 4, 3, 1, &DecodeWiiU_Plain<3, 4, 3, 1, true>, &DecodeWiiU_Plain<3, 4, 3, 1, false> },
+	{ 3, 4, 3, 2, &DecodeWiiU_Plain<3, 4, 3, 2, true>, &DecodeWiiU_Plain<3, 4, 3, 2, false> },
+	{ 3, 4, 3, 3, &DecodeWiiU_Plain<3, 4, 3, 3, true>, &DecodeWiiU_Plain<3, 4, 3, 3, false> },
+	{ 3, 4, 4, 1, &DecodeWiiU_Plain<3, 4, 4, 1, true>, &DecodeWiiU_Plain<3, 4, 4, 1, false> },
+	{ 3, 4, 4, 2, &DecodeWiiU_Plain<3, 4, 4, 2, true>, &DecodeWiiU_Plain<3, 4, 4, 2, false> },
+	{ 3, 4, 4, 3, &DecodeWiiU_Plain<3, 4, 4, 3, true>, &DecodeWiiU_Plain<3, 4, 4, 3, false> },
+	{ 3, 5, 0, 1, &DecodeWiiU_Plain<3, 5, 0, 1, true>, &DecodeWiiU_Plain<3, 5, 0, 1, false> },
+	{ 3, 5, 0, 2, &DecodeWiiU_Plain<3, 5, 0, 2, true>, &DecodeWiiU_Plain<3, 5, 0, 2, false> },
+	{ 3, 5, 0, 3, &DecodeWiiU_Plain<3, 5, 0, 3, true>, &DecodeWiiU_Plain<3, 5, 0, 3, false> },
+	{ 3, 5, 1, 1, &DecodeWiiU_Plain<3, 5, 1, 1, true>, &DecodeWiiU_Plain<3, 5, 1, 1, false> },
+	{ 3, 5, 1, 2, &DecodeWiiU_Plain<3, 5, 1, 2, true>, &DecodeWiiU_Plain<3, 5, 1, 2, false> },
+	{ 3, 5, 1, 3, &DecodeWiiU_Plain<3, 5, 1, 3, true>, &DecodeWiiU_Plain<3, 5, 1, 3, false> },
+	{ 3, 5, 2, 1, &DecodeWiiU_Plain<3, 5, 2, 1, true>, &DecodeWiiU_Plain<3, 5, 2, 1, false> },
+	{ 3, 5, 2, 2, &DecodeWiiU_Plain<3, 5, 2, 2, true>, &DecodeWiiU_Plain<3, 5, 2, 2, false> },
+	{ 3, 5, 2, 3, &DecodeWiiU_Plain<3, 5, 2, 3, true>, &DecodeWiiU_Plain<3, 5, 2, 3, false> },
+	{ 3, 5, 3, 1, &DecodeWiiU_Plain<3, 5, 3, 1, true>, &DecodeWiiU_Plain<3, 5, 3, 1, false> },
+	{ 3, 5, 3, 2, &DecodeWiiU_Plain<3, 5, 3, 2, true>, &DecodeWiiU_Plain<3, 5, 3, 2, false> },
+	{ 3, 5, 3, 3, &DecodeWiiU_Plain<3, 5, 3, 3, true>, &DecodeWiiU_Plain<3, 5, 3, 3, false> },
+	{ 3, 5, 4, 1, &DecodeWiiU_Plain<3, 5, 4, 1, true>, &DecodeWiiU_Plain<3, 5, 4, 1, false> },
+	{ 3, 5, 4, 2, &DecodeWiiU_Plain<3, 5, 4, 2, true>, &DecodeWiiU_Plain<3, 5, 4, 2, false> },
+	{ 3, 5, 4, 3, &DecodeWiiU_Plain<3, 5, 4, 3, true>, &DecodeWiiU_Plain<3, 5, 4, 3, false> },
+	{ 3, 6, 0, 1, &DecodeWiiU_Plain<3, 6, 0, 1, true>, &DecodeWiiU_Plain<3, 6, 0, 1, false> },
+	{ 3, 6, 0, 2, &DecodeWiiU_Plain<3, 6, 0, 2, true>, &DecodeWiiU_Plain<3, 6, 0, 2, false> },
+	{ 3, 6, 0, 3, &DecodeWiiU_Plain<3, 6, 0, 3, true>, &DecodeWiiU_Plain<3, 6, 0, 3, false> },
+	{ 3, 6, 1, 1, &DecodeWiiU_Plain<3, 6, 1, 1, true>, &DecodeWiiU_Plain<3, 6, 1, 1, false> },
+	{ 3, 6, 1, 2, &DecodeWiiU_Plain<3, 6, 1, 2, true>, &DecodeWiiU_Plain<3, 6, 1, 2, false> },
+	{ 3, 6, 1, 3, &DecodeWiiU_Plain<3, 6, 1, 3, true>, &DecodeWiiU_Plain<3, 6, 1, 3, false> },
+	{ 3, 6, 2, 1, &DecodeWiiU_Plain<3, 6, 2, 1, true>, &DecodeWiiU_Plain<3, 6, 2, 1, false> },
+	{ 3, 6, 2, 2, &DecodeWiiU_Plain<3, 6, 2, 2, true>, &DecodeWiiU_Plain<3, 6, 2, 2, false> },
+	{ 3, 6, 2, 3, &DecodeWiiU_Plain<3, 6, 2, 3, true>, &DecodeWiiU_Plain<3, 6, 2, 3, false> },
+	{ 3, 6, 3, 1, &DecodeWiiU_Plain<3, 6, 3, 1, true>, &DecodeWiiU_Plain<3, 6, 3, 1, false> },
+	{ 3, 6, 3, 2, &DecodeWiiU_Plain<3, 6, 3, 2, true>, &DecodeWiiU_Plain<3, 6, 3, 2, false> },
+	{ 3, 6, 3, 3, &DecodeWiiU_Plain<3, 6, 3, 3, true>, &DecodeWiiU_Plain<3, 6, 3, 3, false> },
+	{ 3, 6, 4, 1, &DecodeWiiU_Plain<3, 6, 4, 1, true>, &DecodeWiiU_Plain<3, 6, 4, 1, false> },
+	{ 3, 6, 4, 2, &DecodeWiiU_Plain<3, 6, 4, 2, true>, &DecodeWiiU_Plain<3, 6, 4, 2, false> },
+	{ 3, 6, 4, 3, &DecodeWiiU_Plain<3, 6, 4, 3, true>, &DecodeWiiU_Plain<3, 6, 4, 3, false> },
+	{ 3, 7, 0, 1, &DecodeWiiU_Plain<3, 7, 0, 1, true>, &DecodeWiiU_Plain<3, 7, 0, 1, false> },
+	{ 3, 7, 0, 2, &DecodeWiiU_Plain<3, 7, 0, 2, true>, &DecodeWiiU_Plain<3, 7, 0, 2, false> },
+	{ 3, 7, 0, 3, &DecodeWiiU_Plain<3, 7, 0, 3, true>, &DecodeWiiU_Plain<3, 7, 0, 3, false> },
+	{ 3, 7, 1, 1, &DecodeWiiU_Plain<3, 7, 1, 1, true>, &DecodeWiiU_Plain<3, 7, 1, 1, false> },
+	{ 3, 7, 1, 2, &DecodeWiiU_Plain<3, 7, 1, 2, true>, &DecodeWiiU_Plain<3, 7, 1, 2, false> },
+	{ 3, 7, 1, 3, &DecodeWiiU_Plain<3, 7, 1, 3, true>, &DecodeWiiU_Plain<3, 7, 1, 3, false> },
+	{ 3, 7, 2, 1, &DecodeWiiU_Plain<3, 7, 2, 1, true>, &DecodeWiiU_Plain<3, 7, 2, 1, false> },
+	{ 3, 7, 2, 2, &DecodeWiiU_Plain<3, 7, 2, 2, true>, &DecodeWiiU_Plain<3, 7, 2, 2, false> },
+	{ 3, 7, 2, 3, &DecodeWiiU_Plain<3, 7, 2, 3, true>, &DecodeWiiU_Plain<3, 7, 2, 3, false> },
+	{ 3, 7, 3, 1, &DecodeWiiU_Plain<3, 7, 3, 1, true>, &DecodeWiiU_Plain<3, 7, 3, 1, false> },
+	{ 3, 7, 3, 2, &DecodeWiiU_Plain<3, 7, 3, 2, true>, &DecodeWiiU_Plain<3, 7, 3, 2, false> },
+	{ 3, 7, 3, 3, &DecodeWiiU_Plain<3, 7, 3, 3, true>, &DecodeWiiU_Plain<3, 7, 3, 3, false> },
+	{ 3, 7, 4, 1, &DecodeWiiU_Plain<3, 7, 4, 1, true>, &DecodeWiiU_Plain<3, 7, 4, 1, false> },
+	{ 3, 7, 4, 2, &DecodeWiiU_Plain<3, 7, 4, 2, true>, &DecodeWiiU_Plain<3, 7, 4, 2, false> },
+	{ 3, 7, 4, 3, &DecodeWiiU_Plain<3, 7, 4, 3, true>, &DecodeWiiU_Plain<3, 7, 4, 3, false> },
+};
+
+WiiUVtxDecFunc WiiUPlainDecoderFor(int tc, int col, int nrm, int pos, bool prescale) {
+	for (const auto &e : g_wiiuPlain) {
+		if (e.tc == tc && e.col == col && e.nrm == nrm && e.pos == pos)
+			return e.funcs[prescale ? 0 : 1];
+	}
+	return nullptr;
+}
+
 #endif

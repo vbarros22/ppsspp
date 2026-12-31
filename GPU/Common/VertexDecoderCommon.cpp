@@ -1457,6 +1457,24 @@ void VertexDecoder::SetVertexType(u32 fmt, const VertexDecoderOptions &options, 
 				return;
 			}
 		}
+
+		// Everything else that's plain.
+		const bool plain = !throughmode && morphcount == 1 && wt == 0 && tc != 0 && pos != 0 && col != 1 && col != 2 && col != 3 &&
+			(vtype & GE_VTYPE_MORPHCOUNT_MASK) == 0;
+		if (plain) {
+			const int nrmCode = (nrm == 1 && decFmt.nrmfmt == DEC_FLOAT_3) ? 4 : nrm;
+			const WiiUVtxDecFunc func = WiiUPlainDecoderFor(tc, col, nrmCode, pos, prescale);
+			const WiiUPlainLayout l = WiiUPlainLayoutFor(tc, col, nrmCode, pos);
+			const bool inputMatches = tcoff == l.tcoff && (col == 0 || coloff == l.coloff) && (nrm == 0 || nrmoff == l.nrmoff) &&
+				posoff == l.posoff && size == l.size;
+			const bool outputMatches = decFmt.uvfmt == DEC_FLOAT_2 && decFmt.uvoff == 0 && (col == 0 ? decFmt.c0fmt == 0 : (decFmt.c0fmt == DEC_U8_4 && decFmt.c0off == l.decC0off)) &&
+				(nrm == 0 ? decFmt.nrmfmt == 0 : ((int)decFmt.nrmfmt == l.decNrmFmt && decFmt.nrmoff == l.decNrmoff)) && decFmt.posoff == l.decPosoff && decFmt.stride == l.decStride;
+			if (func && inputMatches && outputMatches) {
+				jitted_ = func;
+				wiiuChecksLeft_ = 8;
+				return;
+			}
+		}
 	}
 #endif
 
@@ -1536,6 +1554,34 @@ void VertexDecoder::DecodeVerts(u8 *decodedptr, const u8 *startPtr, const UVScal
 		u32 key; int count; OSTick start;
 		~PerfNote() { WiiUPerfNoteDecode(key, count, (u64)(u32)(OSGetSystemTick() - start)); }
 	} perfNote{ (fmt_ & 0x00FFFFFF & ~GE_VTYPE_IDX_MASK) | (jitted_ ? 0x01000000u : 0u), perfCount, perfStart };
+#endif
+#if PPSSPP_PLATFORM(WIIU)
+	if (jitted_ && wiiuChecksLeft_ > 0 && count > 0) {
+		wiiuChecksLeft_--;
+		jitted_(startPtr, decodedptr, count, uvScaleOffset);
+		std::vector<u8> ref((size_t)count * stride + 64, 0xCD);
+		const u8 *ptr = startPtr;
+		u8 *decoded = ref.data();
+		prescaleUV_ = uvScaleOffset;
+		const bool fullAlpha = gstate_c.vertexFullAlpha;
+		for (int n = 0; n < count; n++) {
+			for (int i = 0; i < numSteps_; i++)
+				steps_[i](this, ptr, decoded);
+			ptr += size;
+			decoded += stride;
+		}
+		gstate_c.vertexFullAlpha = fullAlpha;
+		for (int b = 0; b < count * stride; b++) {
+			if (ref[b] != decodedptr[b]) {
+				ERROR_LOG(Log::G3D, "WiiU vertex decoder check %06x: byte %d of vertex %d (stride %d) is %02x, the steps give %02x",
+					fmt_ & 0xFFFFFF, b % stride, b / stride, stride, decodedptr[b], ref[b]);
+				break;
+			}
+		}
+		if (wiiuChecksLeft_ == 0)
+			INFO_LOG(Log::G3D, "WiiU vertex decoder check %06x done", fmt_ & 0xFFFFFF);
+		return;
+	}
 #endif
 	if (jitted_ && !validateJit) {
 		// We've compiled the steps into optimized machine code, so just jump!
