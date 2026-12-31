@@ -482,19 +482,144 @@ static inline float BBoxMax(float m, float v) {
 
 #pragma GCC push_options
 #pragma GCC optimize("fp-contract=off")
+// The X and Y part of the bounding box test for n vertices (positions in in, three floats each): clip space X, Y, Z and
+// W from the 4x4 matrix m, Z and W stored to zw, and the running maxima mx (left, top, right, bottom) updated with
+// x + w, y + w, w - x, w - y. In the same order, unfused, as the vector version.
+static void BBoxChunkScalar(const float *m, const float *in, int n, float *zw, float *mx) {
+	float maxL = mx[0], maxT = mx[1], maxR = mx[2], maxB = mx[3];
+	for (int k = 0; k < n; k++) {
+		const float ox = in[k * 3 + 0], oy = in[k * 3 + 1], oz = in[k * 3 + 2];
+		const float x = (ox * m[0] + oy * m[4]) + (oz * m[8] + m[12]);
+		const float y = (ox * m[1] + oy * m[5]) + (oz * m[9] + m[13]);
+		const float z = (ox * m[2] + oy * m[6]) + (oz * m[10] + m[14]);
+		const float w = (ox * m[3] + oy * m[7]) + (oz * m[11] + m[15]);
+		zw[k * 2 + 0] = z;
+		zw[k * 2 + 1] = w;
+		maxL = BBoxMax(maxL, x + w);
+		maxT = BBoxMax(maxT, y + w);
+		maxR = BBoxMax(maxR, w - x);
+		maxB = BBoxMax(maxB, w - y);
+	}
+	mx[0] = maxL; mx[1] = maxT; mx[2] = maxR; mx[3] = maxB;
+}
+
+#if PPSSPP_PLATFORM(WIIU)
+// The same with paired singles: (x, y) and (z, w) as pairs, so half the instructions. One asm block for the whole
+// chunk, so the compiler never sees (and spills half of) a pair. The matrix pairs are in f0-f7, the maxima in f8-f9;
+// f14-f19 are saved and restored whole around it. GQR0 (plain floats) for psq_l/psq_st, as Cafe OS leaves it, which
+// BBoxPSWorks() checks.
+static void BBoxChunkPS(const float *m, const float *in, int n, float *zw, float *mx) {
+	alignas(8) float save[12];
+	__asm__ volatile(
+		"psq_st 14, 0(%[sv]), 0, 0\n"
+		"psq_st 15, 8(%[sv]), 0, 0\n"
+		"psq_st 16, 16(%[sv]), 0, 0\n"
+		"psq_st 17, 24(%[sv]), 0, 0\n"
+		"psq_st 18, 32(%[sv]), 0, 0\n"
+		"psq_st 19, 40(%[sv]), 0, 0\n"
+		"psq_l 0, 0(%[m]), 0, 0\n"
+		"psq_l 1, 8(%[m]), 0, 0\n"
+		"psq_l 2, 16(%[m]), 0, 0\n"
+		"psq_l 3, 24(%[m]), 0, 0\n"
+		"psq_l 4, 32(%[m]), 0, 0\n"
+		"psq_l 5, 40(%[m]), 0, 0\n"
+		"psq_l 6, 48(%[m]), 0, 0\n"
+		"psq_l 7, 56(%[m]), 0, 0\n"
+		"psq_l 8, 0(%[mx]), 0, 0\n"
+		"psq_l 9, 8(%[mx]), 0, 0\n"
+		"mtctr %[n]\n"
+		"1:\n"
+		"lfs 10, 0(%[in])\n"
+		"lfs 11, 4(%[in])\n"
+		"lfs 12, 8(%[in])\n"
+		// (x, y) = (ox * (m0, m1) + oy * (m4, m5)) + (oz * (m8, m9) + (m12, m13))
+		"ps_muls0 13, 0, 10\n"
+		"ps_muls0 14, 2, 11\n"
+		"ps_add 13, 13, 14\n"
+		"ps_muls0 14, 4, 12\n"
+		"ps_add 14, 14, 6\n"
+		"ps_add 17, 13, 14\n"
+		// (z, w), the same with the other columns.
+		"ps_muls0 15, 1, 10\n"
+		"ps_muls0 16, 3, 11\n"
+		"ps_add 15, 15, 16\n"
+		"ps_muls0 16, 5, 12\n"
+		"ps_add 16, 16, 7\n"
+		"ps_add 18, 15, 16\n"
+		"psq_st 18, 0(%[zw]), 0, 0\n"
+		// (w, w), then (x + w, y + w) and (w - x, w - y) into the maxima.
+		"ps_merge11 19, 18, 18\n"
+		"ps_add 13, 17, 19\n"
+		"ps_sub 14, 19, 17\n"
+		"ps_sub 15, 13, 8\n"
+		"ps_sel 8, 15, 13, 8\n"
+		"ps_sub 16, 14, 9\n"
+		"ps_sel 9, 16, 14, 9\n"
+		"addi %[in], %[in], 12\n"
+		"addi %[zw], %[zw], 8\n"
+		"bdnz 1b\n"
+		"psq_st 8, 0(%[mx]), 0, 0\n"
+		"psq_st 9, 8(%[mx]), 0, 0\n"
+		"psq_l 14, 0(%[sv]), 0, 0\n"
+		"psq_l 15, 8(%[sv]), 0, 0\n"
+		"psq_l 16, 16(%[sv]), 0, 0\n"
+		"psq_l 17, 24(%[sv]), 0, 0\n"
+		"psq_l 18, 32(%[sv]), 0, 0\n"
+		"psq_l 19, 40(%[sv]), 0, 0\n"
+		: [in] "+b"(in), [zw] "+b"(zw)
+		: [m] "b"(m), [mx] "b"(mx), [n] "r"(n), [sv] "b"(save)
+		: "fr0", "fr1", "fr2", "fr3", "fr4", "fr5", "fr6", "fr7", "fr8", "fr9", "fr10", "fr11", "fr12", "fr13", "ctr", "memory");
+}
+
+static bool BBoxPSCheck() {
+	alignas(8) float m[16];
+	float in[24];
+	for (int i = 0; i < 16; i++)
+		m[i] = (float)((i * 37) % 23 - 11) * 0.173f;
+	for (int i = 0; i < 24; i++)
+		in[i] = (float)((i * 53) % 29 - 14) * 0.311f;
+	alignas(8) float zw1[16], zw2[16];
+	alignas(8) float mx1[4] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
+	alignas(8) float mx2[4] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
+	BBoxChunkPS(m, in, 8, zw1, mx1);
+	BBoxChunkScalar(m, in, 8, zw2, mx2);
+	const bool same = memcmp(zw1, zw2, sizeof(zw1)) == 0 && memcmp(mx1, mx2, sizeof(mx1)) == 0;
+	if (!same)
+		ERROR_LOG(Log::G3D, "Bounding box test: paired singles don't match the scalar code, not using them");
+	return same;
+}
+
+static bool BBoxPSWorks() {
+	static const bool works = BBoxPSCheck();
+	return works;
+}
+#else
+static void BBoxChunkPS(const float *m, const float *in, int n, float *zw, float *mx) {
+	BBoxChunkScalar(m, in, n, zw, mx);
+}
+static bool BBoxPSWorks() {
+	return false;
+}
+#endif
+#pragma GCC pop_options
+
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
 template<u32 posFmt, u32 idxFmt>
 static void TestBoundingBoxScalar(const float *m, const void *vdata, const void *idata, int vertexCount, const VertexDecoder *dec, BoundingBoxScalarResult *r) {
 	const int stride = dec->VertexSize();
 	const s8 *srcdata = (const s8 *)vdata + dec->posoff;
 	const float vpZScale = gstate.getViewportZScale();
 	const bool depthClip = gstate.isDepthClipEnabled();
-	const float m0 = m[0], m1 = m[1], m2 = m[2], m3 = m[3];
-	const float m4 = m[4], m5 = m[5], m6 = m[6], m7 = m[7];
-	const float m8 = m[8], m9 = m[9], m10 = m[10], m11 = m[11];
-	const float m12 = m[12], m13 = m[13], m14 = m[14], m15 = m[15];
-
 	bool inN = false, inF = false, outZ = false;
-	float maxL = -INFINITY, maxR = -INFINITY, maxT = -INFINITY, maxB = -INFINITY, maxNegZW = -INFINITY;
+	float maxNegZW = -INFINITY;
+	// The X and Y maxima as pairs: left and top, right and bottom.
+	alignas(8) float mx[4] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
+	alignas(8) float mp[16];
+	memcpy(mp, m, sizeof(mp));
+	alignas(8) float zwOut[64];
+	float pin[96];
+	const bool usePS = BBoxPSWorks();
 	float minZ = FLT_MAX, maxZ = -FLT_MAX;
 
 	enum { CHUNK = 32 };
@@ -517,34 +642,25 @@ static void TestBoundingBoxScalar(const float *m, const void *vdata, const void 
 				}
 			}
 		}
-		for (int k = 0; k < n; k++) {
-			float ox, oy, oz;
+		// The positions as floats.
+		for (int k = 0; k < n * 3; k++) {
 			if (posFmt == GE_VTYPE_POS_FLOAT) {
-				memcpy(&ox, &fbits[k * 3 + 0], 4);
-				memcpy(&oy, &fbits[k * 3 + 1], 4);
-				memcpy(&oz, &fbits[k * 3 + 2], 4);
+				memcpy(&pin[k], &fbits[k], 4);
 			} else {
-				double dx, dy, dz;
-				memcpy(&dx, &dbits[k * 3 + 0], 8);
-				memcpy(&dy, &dbits[k * 3 + 1], 8);
-				memcpy(&dz, &dbits[k * 3 + 2], 8);
-				ox = (float)(dx - magic) * intScale;
-				oy = (float)(dy - magic) * intScale;
-				oz = (float)(dz - magic) * intScale;
+				double d;
+				memcpy(&d, &dbits[k], 8);
+				pin[k] = (float)(d - magic) * intScale;
 			}
-
-			const float x = (ox * m0 + oy * m4) + (oz * m8 + m12);
-			const float y = (ox * m1 + oy * m5) + (oz * m9 + m13);
-			const float z = (ox * m2 + oy * m6) + (oz * m10 + m14);
-			const float w = (ox * m3 + oy * m7) + (oz * m11 + m15);
-
-			// "Any vertex has v >= 0" is "the largest v is >= 0", NaNs left out. Kept as running maxima with fsel
-			// rather than as flags: a float compare turned into a bool takes an mfcr, which waits for everything
-			// before it to finish on this CPU, and there were several per vertex.
-			maxL = BBoxMax(maxL, x + w);
-			maxR = BBoxMax(maxR, w - x);
-			maxT = BBoxMax(maxT, y + w);
-			maxB = BBoxMax(maxB, w - y);
+		}
+		// Clip space: the X and Y sides into the maxima, Z and W out for the rest.
+		if (usePS) {
+			BBoxChunkPS(mp, pin, n, zwOut, mx);
+		} else {
+			BBoxChunkScalar(mp, pin, n, zwOut, mx);
+		}
+		for (int k = 0; k < n; k++) {
+			const float z = zwOut[k * 2 + 0];
+			const float w = zwOut[k * 2 + 1];
 			// Divisions are slow here (fdivs, ~18 cycles), so they're skipped where they can't change anything.
 			const float zw = z + w, wz = w - z;
 			// Any zw < 0 is the smallest zw < 0: the same as the largest -zw > 0.
@@ -590,7 +706,7 @@ static void TestBoundingBoxScalar(const float *m, const void *vdata, const void 
 		}
 	}
 
-	const bool inL = maxL >= 0.0f, inR = maxR >= 0.0f, inT = maxT >= 0.0f, inB = maxB >= 0.0f;
+	const bool inL = mx[0] >= 0.0f, inT = mx[1] >= 0.0f, inR = mx[2] >= 0.0f, inB = mx[3] >= 0.0f;
 	const bool behind = maxNegZW > 0.0f;
 	r->insideLeft = inL; r->insideRight = inR; r->insideTop = inT; r->insideBottom = inB;
 	r->insideNear = inN; r->insideFar = inF; r->anyOutsideZ = outZ; r->anyBehindNear = behind;
