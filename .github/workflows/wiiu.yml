@@ -52,10 +52,12 @@ jobs:
         tar -xf /tmp/cafeglsl.tar.xz -C $DEVKITPRO/portlibs/wiiu --strip-components=1
 
     - name: Configure
-      run: cmake -S . -B build-wiiu -G Ninja -DCMAKE_TOOLCHAIN_FILE=$DEVKITPRO/cmake/WiiU.cmake -DCMAKE_BUILD_TYPE=Release
+      # As for the Switch: no Discord there, and no UPnP.
+      run: cmake -S . -B build-wiiu -G Ninja -DCMAKE_TOOLCHAIN_FILE=$DEVKITPRO/cmake/WiiU.cmake -DCMAKE_BUILD_TYPE=Release -DUSE_DISCORD=OFF -DUSE_MINIUPNPC=OFF
 
     - name: Build
-      run: ninja -C build-wiiu PPSSPPWiiU_wuhb
+      # Keep going after an error, to show them all at once.
+      run: ninja -C build-wiiu -k 0 PPSSPPWiiU_wuhb
 
     - name: Package
       run: |
@@ -76,9 +78,9 @@ jobs:
       run: |
         touch /tmp/build.log
         {
-          echo '## First errors'
+          echo '## Errors'
           echo '```'
-          grep -n -m 8 -A 6 -iE '(^|[^a-z])error[: ]|undefined reference|fatal:|FAILED:' /tmp/build.log | cut -c1-400 | head -n 90 || true
+          grep -n -m 40 -A 3 -E '(^|[^A-Za-z])[Ee]rror: |CMake Error|undefined reference|^fatal:' /tmp/build.log | cut -c1-400 | head -n 200 || true
           echo '```'
           echo '## Last lines'
           echo '```'
