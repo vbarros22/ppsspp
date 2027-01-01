@@ -28,7 +28,8 @@ jobs:
       CAFEGLSL_SHA256: 4c18928e9f0c56d041352d6b676c8bdd5b9f89a9c0f61b25fa56207a45aec0fc
     defaults:
       run:
-        shell: bash
+        # Keeps a copy of the output, for the summary below.
+        shell: bash -c "set -o pipefail; bash -e {0} 2>&1 | tee -a /tmp/build.log"
     steps:
     - name: Install build tools
       run: |
@@ -68,3 +69,19 @@ jobs:
         name: ppsspp-wiiu
         path: sd/
         if-no-files-found: error
+
+    - name: Show what failed
+      if: failure()
+      shell: bash
+      run: |
+        touch /tmp/build.log
+        {
+          echo '## First errors'
+          echo '```'
+          grep -n -m 8 -A 6 -iE '(^|[^a-z])error[: ]|undefined reference|fatal:|FAILED:' /tmp/build.log | cut -c1-400 | head -n 90 || true
+          echo '```'
+          echo '## Last lines'
+          echo '```'
+          tail -n 40 /tmp/build.log | cut -c1-400
+          echo '```'
+        } | tee -a "$GITHUB_STEP_SUMMARY"
