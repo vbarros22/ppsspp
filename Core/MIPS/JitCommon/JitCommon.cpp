@@ -50,7 +50,7 @@
 #include "../RiscV/RiscVJit.h"
 #elif PPSSPP_ARCH(LOONGARCH64)
 #include "../LoongArch64/LoongArch64Jit.h"
-#elif PPSSPP_ARCH(POWERPC) && PPSSPP_PLATFORM(WIIU)
+#elif PPSSPP_ARCH(POWERPC) && (PPSSPP_PLATFORM(WIIU) || PPSSPP_PLATFORM(LINUX))
 #include "Common/MemoryUtil.h"
 #include "../PPC/PpcJit.h"
 #endif
@@ -114,6 +114,9 @@ namespace MIPSComp {
 			return new MIPSComp::PpcJit(mipsState);
 		}
 		return new MIPSComp::IRInterpreterJit(mipsState);
+#elif PPSSPP_ARCH(POWERPC) && PPSSPP_PLATFORM(LINUX)
+		// For testing the Wii U's JIT under qemu-ppc.
+		return new MIPSComp::PpcJit(mipsState);
 #else
 		// No native JIT for this architecture.
 		return new MIPSComp::IRInterpreterJit(mipsState);

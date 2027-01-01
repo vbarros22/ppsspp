@@ -1803,6 +1803,8 @@ bool TestCPUEquivalence() {
 	const char *classes = getenv("PPSSPP_CPUFUZZ_CLASSES");
 	const bool verbose = getenv("PPSSPP_CPUFUZZ_VERBOSE") != nullptr;
 	const char *skipCores = getenv("PPSSPP_CPUFUZZ_SKIP");
+	if (const char *disable = getenv("PPSSPP_CPUFUZZ_JITDISABLE"))
+		g_Config.uJitDisableFlags = (u32)strtoul(disable, nullptr, 16);
 	g_fuzzUnknownPrefix = getenv("PPSSPP_CPUFUZZ_UNKNOWNPREFIX") != nullptr;
 	g_fuzzPrintBlocks = getenv("PPSSPP_CPUFUZZ_BLOCKS") != nullptr;
 	const int count = countStr ? atoi(countStr) : 2000;

@@ -29,6 +29,7 @@ Environment variables:
 | `PPSSPP_CPUFUZZ_CODE` | comma-separated hex instructions to run instead of the generated code |
 | `PPSSPP_CPUFUZZ_CODE_SEED` | apply `PPSSPP_CPUFUZZ_CODE` to this seed only |
 | `PPSSPP_CPUFUZZ_SKIP` | cores to skip, by digit: 1 IR interpreter, 2 JIT |
+| `PPSSPP_CPUFUZZ_JITDISABLE` | `JitDisable` flags in hex, like 2000000 (`REGALLOC_GPR`) to test the PowerPC JIT without CafeJIT |
 | `PPSSPP_CPUFUZZ_REPORTS` | how many differences to minimize and print (default 20) |
 | `PPSSPP_CPUFUZZ_VERBOSE` | print every case before running it, to find one that crashes |
 | `PPSSPP_CPUFUZZ_DUMP` | write every core's end state of every case to a file |
