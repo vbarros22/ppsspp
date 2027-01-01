@@ -1,0 +1,70 @@
+# Builds the Wii U port. The artifact's folders go to the root of the SD card.
+name: Wii U
+
+on:
+  push:
+    branches:
+    - wiiu
+    - cafejit-regcache
+    paths-ignore:
+    - '**.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wiiu-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  wiiu:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkitppc:latest
+    env:
+      DEVKITPRO: /opt/devkitpro
+      DEVKITPPC: /opt/devkitpro/devkitPPC
+      CAFEGLSL_VERSION: 1.0.0-rc1
+      CAFEGLSL_SHA256: 4c18928e9f0c56d041352d6b676c8bdd5b9f89a9c0f61b25fa56207a45aec0fc
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - name: Install build tools
+      run: |
+        rm -f /etc/apt/sources.list.d/devkitpro.list
+        apt-get update
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl git ninja-build python3 xz-utils
+
+    - uses: actions/checkout@v7
+
+    - name: Check out submodules
+      run: |
+        git config --global --add safe.directory '*'
+        .github/checkout-submodules.sh
+
+    - name: Install CafeGLSL
+      run: |
+        curl -fsSL -o /tmp/cafeglsl.tar.xz "https://github.com/Exzap/CafeGLSL/releases/download/v$CAFEGLSL_VERSION/cafeglsl-$CAFEGLSL_VERSION-wiiu-ppc.tar.xz"
+        echo "$CAFEGLSL_SHA256  /tmp/cafeglsl.tar.xz" | sha256sum -c
+        mkdir -p $DEVKITPRO/portlibs/wiiu
+        tar -xf /tmp/cafeglsl.tar.xz -C $DEVKITPRO/portlibs/wiiu --strip-components=1
+
+    - name: Configure
+      run: cmake -S . -B build-wiiu -G Ninja -DCMAKE_TOOLCHAIN_FILE=$DEVKITPRO/cmake/WiiU.cmake -DCMAKE_BUILD_TYPE=Release
+
+    - name: Build
+      run: ninja -C build-wiiu PPSSPPWiiU_wuhb
+
+    - name: Package
+      run: |
+        mkdir -p sd/wiiu/apps/ppsspp
+        cp "$(find build-wiiu -name PPSSPPWiiU.wuhb | head -1)" sd/wiiu/apps/ppsspp/
+        cp -r build-wiiu/assets sd/wiiu/apps/ppsspp/
+        ls -la sd/wiiu/apps/ppsspp
+
+    - uses: actions/upload-artifact@v7
+      with:
+        name: ppsspp-wiiu
+        path: sd/
+        if-no-files-found: error
