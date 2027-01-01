@@ -597,79 +597,52 @@ static void BBoxPassA(const float *m, const float *px, const float *py, const fl
 		: "fr0", "fr1", "fr2", "fr3", "fr4", "fr5", "fr6", "fr7", "fr8", "fr9", "fr10", "fr11", "fr12", "fr13", "ctr", "memory");
 }
 
-// Z and W: per lane in acc (pairs), the maxima of -(z + w), -(w - z) and -w, the sum of z + w (for NaNs and infinities),
-// and the smallest and largest (vpZ * z) / w. vpz is the viewport Z scale (as a pair).
-static void BBoxPassB(const float *m, const float *px, const float *py, const float *pz, int pairs, const float *vpz, float *acc) {
-	alignas(8) float save[28];
-	__asm__ volatile(
-		BBOX_SAVE_REGS
-		"lfs 0, 8(%[m])\n"
-		"lfs 1, 24(%[m])\n"
-		"lfs 2, 40(%[m])\n"
-		"lfs 3, 56(%[m])\n"
-		"ps_merge00 3, 3, 3\n"
-		"lfs 4, 12(%[m])\n"
-		"lfs 5, 28(%[m])\n"
-		"lfs 6, 44(%[m])\n"
-		"lfs 7, 60(%[m])\n"
-		"ps_merge00 7, 7, 7\n"
-		"psq_l 8, 0(%[vpz]), 0, 0\n"
-		"psq_l 9, 0(%[acc]), 0, 0\n"
-		"psq_l 10, 8(%[acc]), 0, 0\n"
-		"psq_l 11, 16(%[acc]), 0, 0\n"
-		"psq_l 12, 24(%[acc]), 0, 0\n"
-		"psq_l 13, 32(%[acc]), 0, 0\n"
-		"psq_l 14, 40(%[acc]), 0, 0\n"
-		"mtctr %[n]\n"
-		"1:\n"
-		"psq_l 15, 0(%[px]), 0, 0\n"
-		"psq_l 16, 0(%[py]), 0, 0\n"
-		"psq_l 17, 0(%[pz]), 0, 0\n"
-		"ps_muls0 18, 15, 0\n"
-		"ps_muls0 21, 15, 4\n"
-		"ps_muls0 19, 16, 1\n"
-		"ps_muls0 22, 16, 5\n"
-		"ps_muls0 20, 17, 2\n"
-		"ps_muls0 23, 17, 6\n"
-		"ps_add 18, 18, 19\n"
-		"ps_add 21, 21, 22\n"
-		"ps_add 20, 20, 3\n"
-		"ps_add 23, 23, 7\n"
-		"ps_add 18, 18, 20\n"
-		"ps_add 21, 21, 23\n"
-		// z in 18, w in 21.
-		"ps_add 19, 18, 21\n"
-		"ps_sub 22, 21, 18\n"
-		"ps_mul 24, 8, 18\n"
-		"ps_neg 20, 19\n"
-		"ps_neg 23, 22\n"
-		"ps_neg 25, 21\n"
-		"ps_div 26, 24, 21\n"
-		"ps_add 12, 12, 19\n"
-		"ps_sub 15, 20, 9\n"
-		"ps_sub 16, 23, 10\n"
-		"ps_sub 17, 25, 11\n"
-		"ps_sel 9, 15, 20, 9\n"
-		"ps_sel 10, 16, 23, 10\n"
-		"ps_sel 11, 17, 25, 11\n"
-		"ps_sub 15, 13, 26\n"
-		"ps_sub 16, 26, 14\n"
-		"ps_sel 13, 15, 26, 13\n"
-		"ps_sel 14, 16, 26, 14\n"
-		"addi %[px], %[px], 8\n"
-		"addi %[py], %[py], 8\n"
-		"addi %[pz], %[pz], 8\n"
-		"bdnz 1b\n"
-		"psq_st 9, 0(%[acc]), 0, 0\n"
-		"psq_st 10, 8(%[acc]), 0, 0\n"
-		"psq_st 11, 16(%[acc]), 0, 0\n"
-		"psq_st 12, 24(%[acc]), 0, 0\n"
-		"psq_st 13, 32(%[acc]), 0, 0\n"
-		"psq_st 14, 40(%[acc]), 0, 0\n"
+// Z and W, per lane, accumulated in acc (pairs): the maxima of -(z + w), of the near and far distances (z + w + deltaZ,
+// w - z + deltaZ, deltaZ = (1 / w) * 0.0000304) and of their negatives, and the smallest and largest (vpZ * z) / w.
+// With depthClip, a vertex behind the near plane (z + w < 0) has no (vpZ * z) / w. The same arithmetic as the scalar
+// loop, for every vertex (which its shortcuts don't change the results of). k: vpZ, 0.0000304, 1, NaN, as pairs.
+#define BBOX_PASSB_HEAD \
+		BBOX_SAVE_REGS \
+		"lfs 0, 8(%[m])\n" "lfs 1, 24(%[m])\n" "lfs 2, 40(%[m])\n" "lfs 3, 56(%[m])\n" "ps_merge00 3, 3, 3\n" \
+		"lfs 4, 12(%[m])\n" "lfs 5, 28(%[m])\n" "lfs 6, 44(%[m])\n" "lfs 7, 60(%[m])\n" "ps_merge00 7, 7, 7\n" \
+		"psq_l 8, 0(%[k]), 0, 0\n" "psq_l 9, 8(%[k]), 0, 0\n" "psq_l 10, 16(%[k]), 0, 0\n" "psq_l 18, 24(%[k]), 0, 0\n" \
+		"psq_l 11, 0(%[acc]), 0, 0\n" "psq_l 12, 8(%[acc]), 0, 0\n" "psq_l 13, 16(%[acc]), 0, 0\n" "psq_l 14, 24(%[acc]), 0, 0\n" \
+		"psq_l 15, 32(%[acc]), 0, 0\n" "psq_l 16, 40(%[acc]), 0, 0\n" "psq_l 17, 48(%[acc]), 0, 0\n" \
+		"mtctr %[n]\n" \
+		"1:\n" \
+		"psq_l 19, 0(%[px]), 0, 0\n" "psq_l 20, 0(%[py]), 0, 0\n" "psq_l 21, 0(%[pz]), 0, 0\n" \
+		"ps_muls0 22, 19, 0\n" "ps_muls0 25, 19, 4\n" "ps_muls0 23, 20, 1\n" "ps_muls0 26, 20, 5\n" \
+		"ps_muls0 24, 21, 2\n" "ps_muls0 27, 21, 6\n" \
+		"ps_add 22, 22, 23\n" "ps_add 25, 25, 26\n" "ps_add 24, 24, 3\n" "ps_add 27, 27, 7\n" \
+		"ps_add 22, 22, 24\n" "ps_add 25, 25, 27\n" \
+		/* z in 22, w in 25 */ \
+		"ps_div 26, 10, 25\n" "ps_mul 24, 8, 22\n" "ps_add 19, 22, 25\n" "ps_sub 20, 25, 22\n" \
+		"ps_div 27, 24, 25\n" "ps_neg 21, 19\n" "ps_mul 26, 26, 9\n" \
+		"ps_sub 23, 21, 11\n" "ps_sel 11, 23, 21, 11\n" \
+		"ps_add 22, 19, 26\n" "ps_add 24, 20, 26\n"
+#define BBOX_PASSB_TAIL \
+		"ps_sub 23, 22, 12\n" "ps_sel 12, 23, 22, 12\n" "ps_sub 25, 24, 13\n" "ps_sel 13, 25, 24, 13\n" \
+		"ps_neg 22, 22\n" "ps_neg 24, 24\n" \
+		"ps_sub 23, 22, 14\n" "ps_sel 14, 23, 22, 14\n" "ps_sub 25, 24, 15\n" "ps_sel 15, 25, 24, 15\n" \
+		"ps_sub 23, 16, 27\n" "ps_sel 16, 23, 27, 16\n" "ps_sub 25, 27, 17\n" "ps_sel 17, 25, 27, 17\n" \
+		"addi %[px], %[px], 8\n" "addi %[py], %[py], 8\n" "addi %[pz], %[pz], 8\n" \
+		"bdnz 1b\n" \
+		"psq_st 11, 0(%[acc]), 0, 0\n" "psq_st 12, 8(%[acc]), 0, 0\n" "psq_st 13, 16(%[acc]), 0, 0\n" "psq_st 14, 24(%[acc]), 0, 0\n" \
+		"psq_st 15, 32(%[acc]), 0, 0\n" "psq_st 16, 40(%[acc]), 0, 0\n" "psq_st 17, 48(%[acc]), 0, 0\n" \
 		BBOX_RESTORE_REGS
-		: [px] "+b"(px), [py] "+b"(py), [pz] "+b"(pz)
-		: [m] "b"(m), [acc] "b"(acc), [n] "r"(pairs), [sv] "b"(save), [vpz] "b"(vpz)
-		: "fr0", "fr1", "fr2", "fr3", "fr4", "fr5", "fr6", "fr7", "fr8", "fr9", "fr10", "fr11", "fr12", "fr13", "ctr", "memory");
+#define BBOX_PASSB_OPERANDS \
+		: [px] "+b"(px), [py] "+b"(py), [pz] "+b"(pz) \
+		: [m] "b"(m), [acc] "b"(acc), [n] "r"(pairs), [sv] "b"(save), [k] "b"(k) \
+		: "fr0", "fr1", "fr2", "fr3", "fr4", "fr5", "fr6", "fr7", "fr8", "fr9", "fr10", "fr11", "fr12", "fr13", "ctr", "memory"
+
+static void BBoxPassB(const float *m, const float *px, const float *py, const float *pz, int pairs, const float *k, bool depthClip, float *acc) {
+	alignas(8) float save[28];
+	if (depthClip) {
+		// Behind near (z + w < 0, or NaN): no num / w.
+		__asm__ volatile(BBOX_PASSB_HEAD "ps_sel 27, 19, 27, 18\n" BBOX_PASSB_TAIL BBOX_PASSB_OPERANDS);
+	} else {
+		__asm__ volatile(BBOX_PASSB_HEAD BBOX_PASSB_TAIL BBOX_PASSB_OPERANDS);
+	}
 }
 
 static bool BBoxPSCheck() {
@@ -698,21 +671,25 @@ static bool BBoxPSCheck() {
 		if (v != mx2[i])
 			same = false;
 	}
-	// And the pass B values against the scalar z and w.
-	alignas(8) const float vpz[2] = { 1.5f, 1.5f };
-	alignas(8) float accB[12] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, 0.0f, 0.0f, FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX };
-	BBoxPassB(m, px, py, pz, 4, vpz, accB);
-	float mNZW = -INFINITY, mNW = -INFINITY, qMin = FLT_MAX, qMax = -FLT_MAX;
-	for (int k = 0; k < 8; k++) {
-		const float z = zw2[k * 2], w = zw2[k * 2 + 1];
-		mNZW = std::max(mNZW, -(z + w));
-		mNW = std::max(mNW, -w);
+	// And pass B against the scalar loop's arithmetic.
+	alignas(8) const float k[8] = { 1.5f, 1.5f, 0.0000304f, 0.0000304f, 1.0f, 1.0f, NAN, NAN };
+	alignas(8) float accB[14] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY,
+		FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX };
+	BBoxPassB(m, px, py, pz, 4, k, false, accB);
+	float mNZW = -INFINITY, mND = -INFINITY, mFD = -INFINITY, qMin = FLT_MAX, qMax = -FLT_MAX;
+	for (int i = 0; i < 8; i++) {
+		const float z = zw2[i * 2], w = zw2[i * 2 + 1];
+		const float zw = z + w, wz = w - z;
+		const float deltaZ = (1.0f / w) * 0.0000304f;
+		mNZW = std::max(mNZW, -zw);
+		mND = std::max(mND, zw + deltaZ);
+		mFD = std::max(mFD, wz + deltaZ);
 		const float q = (1.5f * z) / w;
 		qMin = std::min(qMin, q);
 		qMax = std::max(qMax, q);
 	}
-	if (std::max(accB[0], accB[1]) != mNZW || std::max(accB[4], accB[5]) != mNW ||
-		std::min(accB[8], accB[9]) != qMin || std::max(accB[10], accB[11]) != qMax)
+	if (std::max(accB[0], accB[1]) != mNZW || std::max(accB[2], accB[3]) != mND || std::max(accB[4], accB[5]) != mFD ||
+		std::min(accB[10], accB[11]) != qMin || std::max(accB[12], accB[13]) != qMax)
 		same = false;
 	if (!same)
 		ERROR_LOG(Log::G3D, "Bounding box test: paired singles don't match the scalar code, not using them");
@@ -725,7 +702,7 @@ static bool BBoxPSWorks() {
 }
 #else
 static void BBoxPassA(const float *m, const float *px, const float *py, const float *pz, int pairs, float *acc) {}
-static void BBoxPassB(const float *m, const float *px, const float *py, const float *pz, int pairs, const float *vpz, float *acc) {}
+static void BBoxPassB(const float *m, const float *px, const float *py, const float *pz, int pairs, const float *k, bool depthClip, float *acc) {}
 static bool BBoxPSWorks() {
 	return false;
 }
@@ -735,7 +712,7 @@ static bool BBoxPSWorks() {
 #pragma GCC push_options
 #pragma GCC optimize("fp-contract=off")
 template<u32 posFmt, u32 idxFmt>
-static void TestBoundingBoxScalar(const float *m, const void *vdata, const void *idata, int vertexCount, const VertexDecoder *dec, BoundingBoxScalarResult *r) {
+static void TestBoundingBoxScalar(const float *m, const void *vdata, const void *idata, int vertexCount, const VertexDecoder *dec, BoundingBoxScalarResult *r, bool allowPS = true) {
 	const int stride = dec->VertexSize();
 	const s8 *srcdata = (const s8 *)vdata + dec->posoff;
 	const float vpZScale = gstate.getViewportZScale();
@@ -751,8 +728,10 @@ static void TestBoundingBoxScalar(const float *m, const void *vdata, const void 
 	alignas(8) float px[34], py[34], pz[34];
 	// Pass A's maxima, as pairs of lanes: left, top, right, bottom.
 	alignas(8) float accA[8] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY };
-	alignas(8) const float vpz[2] = { vpZScale, vpZScale };
-	const bool usePS = BBoxPSWorks();
+	alignas(8) const float kB[8] = { vpZScale, vpZScale, 0.0000304f, 0.0000304f, 1.0f, 1.0f, NAN, NAN };
+	alignas(8) float accB[14] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY,
+		FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX };
+	const bool usePS = allowPS && BBoxPSWorks();
 	float minZ = FLT_MAX, maxZ = -FLT_MAX;
 
 	enum { CHUNK = 32 };
@@ -833,7 +812,6 @@ static void TestBoundingBoxScalar(const float *m, const void *vdata, const void 
 				}
 			}
 		};
-		// Clip space: the X and Y sides into the maxima, Z and W out for the rest.
 		if (usePS) {
 			// As separate X, Y and Z arrays, padded to an even count with the last vertex (which changes nothing).
 			for (int k = 0; k < n; k++) {
@@ -848,53 +826,24 @@ static void TestBoundingBoxScalar(const float *m, const void *vdata, const void 
 			}
 			const int pairs = (n + 1) / 2;
 			BBoxPassA(mp, px, py, pz, pairs, accA);
-			alignas(8) float accB[12] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, 0.0f, 0.0f, FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX };
-			BBoxPassB(mp, px, py, pz, pairs, vpz, accB);
-			// All of the chunk's vertices with w > 0 and within -w <= z <= w, and nothing NaN or infinite, is what
-			// the loop below handles the quickest way: inside near and far, nothing outside Z or behind near, and
-			// each num / w counting.
-			if (std::isfinite(accB[6]) && std::isfinite(accB[7]) && std::max(accB[4], accB[5]) < 0.0f &&
-				std::max(accB[0], accB[1]) <= 0.0f && std::max(accB[2], accB[3]) <= 0.0f) {
-				const float qMin = std::min(accB[8], accB[9]);
-				const float qMax = std::max(accB[10], accB[11]);
-#if PPSSPP_PLATFORM(WIIU)
-				static int checksLeft = 2000;
-				if (checksLeft > 0) {
-					// A test build's check of the above against the loop.
-					checksLeft--;
-					alignas(8) float mxUnused[4] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
-					BBoxChunkScalar(mp, pin, n, zwOut, mxUnused);
-					bool n2 = inN, f2 = inF, o2 = outZ;
-					float nz2 = maxNegZW, mn2 = minZ, mx2 = maxZ;
-					zLoop(n2, f2, o2, nz2, mn2, mx2);
-					const float mn1 = qMin < minZ ? qMin : minZ, mx1 = qMax > maxZ ? qMax : maxZ;
-					if (!n2 || !f2 || o2 != outZ || (nz2 > 0.0f) != (maxNegZW > 0.0f) || mn1 != mn2 || mx1 != mx2)
-						ERROR_LOG(Log::G3D, "Bounding box check: %d %d %d %d, min %g vs %g, max %g vs %g", n2, f2, o2, nz2 > 0.0f, mn1, mn2, mx1, mx2);
-					if (checksLeft == 0)
-						INFO_LOG(Log::G3D, "Bounding box checks done");
-				}
-#endif
-				inN = true;
-				inF = true;
-				if (qMin < minZ)
-					minZ = qMin;
-				if (qMax > maxZ)
-					maxZ = qMax;
-				continue;
-			}
-			// The loop needs each vertex's z and w; the maxima are already in accA.
-			alignas(8) float mxUnused[4] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
-			BBoxChunkScalar(mp, pin, n, zwOut, mxUnused);
+			BBoxPassB(mp, px, py, pz, pairs, kB, depthClip, accB);
 		} else {
+			// Clip space: the X and Y sides into the maxima, Z and W out for the rest.
 			BBoxChunkScalar(mp, pin, n, zwOut, mx);
+			zLoop(inN, inF, outZ, maxNegZW, minZ, maxZ);
 		}
-		zLoop(inN, inF, outZ, maxNegZW, minZ, maxZ);
 
 	}
 
 	if (usePS) {
 		for (int i = 0; i < 4; i++)
 			mx[i] = BBoxMax(BBoxMax(mx[i], accA[i * 2]), accA[i * 2 + 1]);
+		maxNegZW = BBoxMax(accB[0], accB[1]);
+		inN = BBoxMax(accB[2], accB[3]) >= 0.0f;
+		inF = BBoxMax(accB[4], accB[5]) >= 0.0f;
+		outZ = BBoxMax(accB[6], accB[7]) > 0.0f || BBoxMax(accB[8], accB[9]) > 0.0f;
+		minZ = std::min(accB[10], accB[11]);
+		maxZ = std::max(accB[12], accB[13]);
 	}
 	const bool inL = mx[0] >= 0.0f, inT = mx[1] >= 0.0f, inR = mx[2] >= 0.0f, inB = mx[3] >= 0.0f;
 	const bool behind = maxNegZW > 0.0f;
@@ -902,6 +851,25 @@ static void TestBoundingBoxScalar(const float *m, const void *vdata, const void 
 	r->insideNear = inN; r->insideFar = inF; r->anyOutsideZ = outZ; r->anyBehindNear = behind;
 	r->minProjZ = minZ;
 	r->maxProjZ = maxZ;
+#if PPSSPP_PLATFORM(WIIU)
+	static int checksLeft = 3000;
+	if (usePS && checksLeft > 0) {
+		// A test build's check against the scalar loop, the whole result.
+		checksLeft--;
+		BoundingBoxScalarResult r2;
+		TestBoundingBoxScalar<posFmt, idxFmt>(m, vdata, idata, vertexCount, dec, &r2, false);
+		if (r2.insideLeft != r->insideLeft || r2.insideRight != r->insideRight || r2.insideTop != r->insideTop || r2.insideBottom != r->insideBottom ||
+			r2.insideNear != r->insideNear || r2.insideFar != r->insideFar || r2.anyOutsideZ != r->anyOutsideZ || r2.anyBehindNear != r->anyBehindNear ||
+			r2.minProjZ != r->minProjZ || r2.maxProjZ != r->maxProjZ) {
+			ERROR_LOG(Log::G3D, "Bounding box check (%d verts): LRTBNF %d%d%d%d%d%d/%d%d%d%d%d%d outZ %d/%d behind %d/%d min %g/%g max %g/%g", vertexCount,
+				r->insideLeft, r->insideRight, r->insideTop, r->insideBottom, r->insideNear, r->insideFar,
+				r2.insideLeft, r2.insideRight, r2.insideTop, r2.insideBottom, r2.insideNear, r2.insideFar,
+				r->anyOutsideZ, r2.anyOutsideZ, r->anyBehindNear, r2.anyBehindNear, r->minProjZ, r2.minProjZ, r->maxProjZ, r2.maxProjZ);
+		}
+		if (checksLeft == 0)
+			INFO_LOG(Log::G3D, "Bounding box checks done");
+	}
+#endif
 }
 #pragma GCC pop_options
 
