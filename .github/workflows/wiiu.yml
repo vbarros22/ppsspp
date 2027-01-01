@@ -1,4 +1,4 @@
-# Builds the Wii U port. The artifact's folders go to the root of the SD card.
+# Builds the Wii U port with devkitPro's image. The artifact's folders go to the root of the SD card.
 name: Wii U
 
 on:
