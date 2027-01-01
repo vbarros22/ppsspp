@@ -508,151 +508,212 @@ static void BBoxChunkScalar(const float *m, const float *in, int n, float *zw, f
 // chunk, so the compiler never sees (and spills half of) a pair. The matrix pairs are in f0-f7, the maxima in f8-f9;
 // f14-f19 are saved and restored whole around it. GQR0 (plain floats) for psq_l/psq_st, as Cafe OS leaves it, which
 // BBoxPSWorks() checks.
-// zf: in and out, the maxima of -(z + w), -(w - z) and -w (0-2), the viewport Z scale (3), and the sum of (z, w) (4-5).
-// zd: in and out, as doubles, the num and w (num = Z scale * z) of the smallest num / w (0-1) and of the largest (2-3),
-// picked by comparing exact cross products, as only vertices with w > 0 count when it's used.
-static void BBoxChunkPS(const float *m, const float *in, int n, float *zw, float *mx, float *zf, double *zd) {
-	alignas(8) float save[34];
+// With paired singles, two vertices at a time, one per lane, so that X, Y, Z and W are four independent chains: this
+// CPU's FPU waits for each result before it starts on an instruction that needs it, so a vertex on its own is mostly
+// waiting. The positions come as separate X, Y and Z arrays (px, py, pz), with an even count. In the same order,
+// unfused, as the scalar code. f14-f27 are saved and restored whole; GQR0 (plain floats) for psq_l/psq_st.
+#define BBOX_SAVE_REGS \
+	"psq_st 14, 0(%[sv]), 0, 0\n" "psq_st 15, 8(%[sv]), 0, 0\n" "psq_st 16, 16(%[sv]), 0, 0\n" "psq_st 17, 24(%[sv]), 0, 0\n" \
+	"psq_st 18, 32(%[sv]), 0, 0\n" "psq_st 19, 40(%[sv]), 0, 0\n" "psq_st 20, 48(%[sv]), 0, 0\n" "psq_st 21, 56(%[sv]), 0, 0\n" \
+	"psq_st 22, 64(%[sv]), 0, 0\n" "psq_st 23, 72(%[sv]), 0, 0\n" "psq_st 24, 80(%[sv]), 0, 0\n" "psq_st 25, 88(%[sv]), 0, 0\n" \
+	"psq_st 26, 96(%[sv]), 0, 0\n" "psq_st 27, 104(%[sv]), 0, 0\n"
+#define BBOX_RESTORE_REGS \
+	"psq_l 14, 0(%[sv]), 0, 0\n" "psq_l 15, 8(%[sv]), 0, 0\n" "psq_l 16, 16(%[sv]), 0, 0\n" "psq_l 17, 24(%[sv]), 0, 0\n" \
+	"psq_l 18, 32(%[sv]), 0, 0\n" "psq_l 19, 40(%[sv]), 0, 0\n" "psq_l 20, 48(%[sv]), 0, 0\n" "psq_l 21, 56(%[sv]), 0, 0\n" \
+	"psq_l 22, 64(%[sv]), 0, 0\n" "psq_l 23, 72(%[sv]), 0, 0\n" "psq_l 24, 80(%[sv]), 0, 0\n" "psq_l 25, 88(%[sv]), 0, 0\n" \
+	"psq_l 26, 96(%[sv]), 0, 0\n" "psq_l 27, 104(%[sv]), 0, 0\n"
+
+// X, Y and W: the maxima of x + w, y + w, w - x and w - y, per lane, in acc (pairs: left, top, right, bottom).
+static void BBoxPassA(const float *m, const float *px, const float *py, const float *pz, int pairs, float *acc) {
+	alignas(8) float save[28];
 	__asm__ volatile(
-		"psq_st 14, 0(%[sv]), 0, 0\n"
-		"psq_st 15, 8(%[sv]), 0, 0\n"
-		"psq_st 16, 16(%[sv]), 0, 0\n"
-		"psq_st 17, 24(%[sv]), 0, 0\n"
-		"psq_st 18, 32(%[sv]), 0, 0\n"
-		"psq_st 19, 40(%[sv]), 0, 0\n"
-		"psq_st 20, 48(%[sv]), 0, 0\n"
-		"psq_st 21, 56(%[sv]), 0, 0\n"
-		"psq_st 22, 64(%[sv]), 0, 0\n"
-		"psq_st 23, 72(%[sv]), 0, 0\n"
-		"psq_st 24, 80(%[sv]), 0, 0\n"
-		"psq_st 25, 88(%[sv]), 0, 0\n"
-		"psq_st 26, 96(%[sv]), 0, 0\n"
-		"psq_st 27, 104(%[sv]), 0, 0\n"
-		"psq_st 28, 112(%[sv]), 0, 0\n"
-		"psq_st 29, 120(%[sv]), 0, 0\n"
-		"psq_st 30, 128(%[sv]), 0, 0\n"
-		"psq_l 0, 0(%[m]), 0, 0\n"
-		"psq_l 1, 8(%[m]), 0, 0\n"
-		"psq_l 2, 16(%[m]), 0, 0\n"
-		"psq_l 3, 24(%[m]), 0, 0\n"
-		"psq_l 4, 32(%[m]), 0, 0\n"
-		"psq_l 5, 40(%[m]), 0, 0\n"
-		"psq_l 6, 48(%[m]), 0, 0\n"
-		"psq_l 7, 56(%[m]), 0, 0\n"
-		"psq_l 8, 0(%[mx]), 0, 0\n"
-		"psq_l 9, 8(%[mx]), 0, 0\n"
-		"lfs 28, 0(%[zf])\n"
-		"lfs 29, 4(%[zf])\n"
-		"lfs 30, 8(%[zf])\n"
-		"lfs 27, 12(%[zf])\n"
-		"psq_l 22, 16(%[zf]), 0, 0\n"
-		"lfd 23, 0(%[zd])\n"
-		"lfd 24, 8(%[zd])\n"
-		"lfd 25, 16(%[zd])\n"
-		"lfd 26, 24(%[zd])\n"
+		BBOX_SAVE_REGS
+		"lfs 0, 0(%[m])\n"
+		"lfs 1, 16(%[m])\n"
+		"lfs 2, 32(%[m])\n"
+		"lfs 3, 48(%[m])\n"
+		"ps_merge00 3, 3, 3\n"
+		"lfs 4, 4(%[m])\n"
+		"lfs 5, 20(%[m])\n"
+		"lfs 6, 36(%[m])\n"
+		"lfs 7, 52(%[m])\n"
+		"ps_merge00 7, 7, 7\n"
+		"lfs 8, 12(%[m])\n"
+		"lfs 9, 28(%[m])\n"
+		"lfs 10, 44(%[m])\n"
+		"lfs 11, 60(%[m])\n"
+		"ps_merge00 11, 11, 11\n"
+		"psq_l 12, 0(%[acc]), 0, 0\n"
+		"psq_l 13, 8(%[acc]), 0, 0\n"
+		"psq_l 14, 16(%[acc]), 0, 0\n"
+		"psq_l 15, 24(%[acc]), 0, 0\n"
 		"mtctr %[n]\n"
 		"1:\n"
-		"lfs 10, 0(%[in])\n"
-		"lfs 11, 4(%[in])\n"
-		"lfs 12, 8(%[in])\n"
-		// (x, y) = (ox * (m0, m1) + oy * (m4, m5)) + (oz * (m8, m9) + (m12, m13))
-		"ps_muls0 13, 0, 10\n"
-		"ps_muls0 14, 2, 11\n"
-		"ps_add 13, 13, 14\n"
-		"ps_muls0 14, 4, 12\n"
-		"ps_add 14, 14, 6\n"
-		"ps_add 17, 13, 14\n"
-		// (z, w), the same with the other columns.
-		"ps_muls0 15, 1, 10\n"
-		"ps_muls0 16, 3, 11\n"
-		"ps_add 15, 15, 16\n"
-		"ps_muls0 16, 5, 12\n"
-		"ps_add 16, 16, 7\n"
-		"ps_add 18, 15, 16\n"
-		"psq_st 18, 0(%[zw]), 0, 0\n"
-		// (w, w), then (x + w, y + w) and (w - x, w - y) into the maxima.
-		"ps_merge11 19, 18, 18\n"
-		"ps_add 13, 17, 19\n"
-		"ps_sub 14, 19, 17\n"
-		"ps_sub 15, 13, 8\n"
-		"ps_sel 8, 15, 13, 8\n"
-		"ps_sub 16, 14, 9\n"
-		"ps_sel 9, 16, 14, 9\n"
-		// Z: the sum (for NaNs and infinities), then -(z + w), -(w - z) and -w into their maxima.
-		"ps_add 22, 22, 18\n"
-		"fadds 13, 18, 19\n"
-		"fsubs 14, 19, 18\n"
-		"fneg 13, 13\n"
-		"fsubs 15, 13, 28\n"
-		"fsel 28, 15, 13, 28\n"
-		"fneg 14, 14\n"
-		"fsubs 15, 14, 29\n"
-		"fsel 29, 15, 14, 29\n"
-		"fneg 16, 19\n"
-		"fsubs 15, 16, 30\n"
-		"fsel 30, 15, 16, 30\n"
-		// num = scale * z; num / w below the smallest if dnMin * w - num * dwMin >= 0 (w and dwMin > 0).
-		"fmuls 16, 27, 18\n"
-		"fmul 13, 23, 19\n"
-		"fmul 14, 16, 24\n"
-		"fsub 13, 13, 14\n"
-		"fsel 23, 13, 16, 23\n"
-		"fsel 24, 13, 19, 24\n"
-		"fmul 13, 16, 26\n"
-		"fmul 14, 25, 19\n"
-		"fsub 13, 13, 14\n"
-		"fsel 25, 13, 16, 25\n"
-		"fsel 26, 13, 19, 26\n"
-		"addi %[in], %[in], 12\n"
-		"addi %[zw], %[zw], 8\n"
+		"psq_l 16, 0(%[px]), 0, 0\n"
+		"psq_l 17, 0(%[py]), 0, 0\n"
+		"psq_l 18, 0(%[pz]), 0, 0\n"
+		"ps_muls0 19, 16, 0\n"
+		"ps_muls0 22, 16, 4\n"
+		"ps_muls0 25, 16, 8\n"
+		"ps_muls0 20, 17, 1\n"
+		"ps_muls0 23, 17, 5\n"
+		"ps_muls0 26, 17, 9\n"
+		"ps_muls0 21, 18, 2\n"
+		"ps_muls0 24, 18, 6\n"
+		"ps_muls0 27, 18, 10\n"
+		"ps_add 19, 19, 20\n"
+		"ps_add 22, 22, 23\n"
+		"ps_add 25, 25, 26\n"
+		"ps_add 21, 21, 3\n"
+		"ps_add 24, 24, 7\n"
+		"ps_add 27, 27, 11\n"
+		"ps_add 19, 19, 21\n"
+		"ps_add 22, 22, 24\n"
+		"ps_add 25, 25, 27\n"
+		// x in 19, y in 22, w in 25.
+		"ps_add 20, 19, 25\n"
+		"ps_add 23, 22, 25\n"
+		"ps_sub 21, 25, 19\n"
+		"ps_sub 24, 25, 22\n"
+		"ps_sub 26, 20, 12\n"
+		"ps_sub 27, 23, 13\n"
+		"ps_sub 16, 21, 14\n"
+		"ps_sub 17, 24, 15\n"
+		"ps_sel 12, 26, 20, 12\n"
+		"ps_sel 13, 27, 23, 13\n"
+		"ps_sel 14, 16, 21, 14\n"
+		"ps_sel 15, 17, 24, 15\n"
+		"addi %[px], %[px], 8\n"
+		"addi %[py], %[py], 8\n"
+		"addi %[pz], %[pz], 8\n"
 		"bdnz 1b\n"
-		"psq_st 8, 0(%[mx]), 0, 0\n"
-		"psq_st 9, 8(%[mx]), 0, 0\n"
-		"stfs 28, 0(%[zf])\n"
-		"stfs 29, 4(%[zf])\n"
-		"stfs 30, 8(%[zf])\n"
-		"psq_st 22, 16(%[zf]), 0, 0\n"
-		"stfd 23, 0(%[zd])\n"
-		"stfd 24, 8(%[zd])\n"
-		"stfd 25, 16(%[zd])\n"
-		"stfd 26, 24(%[zd])\n"
-		"psq_l 14, 0(%[sv]), 0, 0\n"
-		"psq_l 15, 8(%[sv]), 0, 0\n"
-		"psq_l 16, 16(%[sv]), 0, 0\n"
-		"psq_l 17, 24(%[sv]), 0, 0\n"
-		"psq_l 18, 32(%[sv]), 0, 0\n"
-		"psq_l 19, 40(%[sv]), 0, 0\n"
-		"psq_l 20, 48(%[sv]), 0, 0\n"
-		"psq_l 21, 56(%[sv]), 0, 0\n"
-		"psq_l 22, 64(%[sv]), 0, 0\n"
-		"psq_l 23, 72(%[sv]), 0, 0\n"
-		"psq_l 24, 80(%[sv]), 0, 0\n"
-		"psq_l 25, 88(%[sv]), 0, 0\n"
-		"psq_l 26, 96(%[sv]), 0, 0\n"
-		"psq_l 27, 104(%[sv]), 0, 0\n"
-		"psq_l 28, 112(%[sv]), 0, 0\n"
-		"psq_l 29, 120(%[sv]), 0, 0\n"
-		"psq_l 30, 128(%[sv]), 0, 0\n"
-		: [in] "+b"(in), [zw] "+b"(zw)
-		: [m] "b"(m), [mx] "b"(mx), [n] "r"(n), [sv] "b"(save), [zf] "b"(zf), [zd] "b"(zd)
+		"psq_st 12, 0(%[acc]), 0, 0\n"
+		"psq_st 13, 8(%[acc]), 0, 0\n"
+		"psq_st 14, 16(%[acc]), 0, 0\n"
+		"psq_st 15, 24(%[acc]), 0, 0\n"
+		BBOX_RESTORE_REGS
+		: [px] "+b"(px), [py] "+b"(py), [pz] "+b"(pz)
+		: [m] "b"(m), [acc] "b"(acc), [n] "r"(pairs), [sv] "b"(save)
+		: "fr0", "fr1", "fr2", "fr3", "fr4", "fr5", "fr6", "fr7", "fr8", "fr9", "fr10", "fr11", "fr12", "fr13", "ctr", "memory");
+}
+
+// Z and W: per lane in acc (pairs), the maxima of -(z + w), -(w - z) and -w, the sum of z + w (for NaNs and infinities),
+// and the smallest and largest (vpZ * z) / w. vpz is the viewport Z scale (as a pair).
+static void BBoxPassB(const float *m, const float *px, const float *py, const float *pz, int pairs, const float *vpz, float *acc) {
+	alignas(8) float save[28];
+	__asm__ volatile(
+		BBOX_SAVE_REGS
+		"lfs 0, 8(%[m])\n"
+		"lfs 1, 24(%[m])\n"
+		"lfs 2, 40(%[m])\n"
+		"lfs 3, 56(%[m])\n"
+		"ps_merge00 3, 3, 3\n"
+		"lfs 4, 12(%[m])\n"
+		"lfs 5, 28(%[m])\n"
+		"lfs 6, 44(%[m])\n"
+		"lfs 7, 60(%[m])\n"
+		"ps_merge00 7, 7, 7\n"
+		"psq_l 8, 0(%[vpz]), 0, 0\n"
+		"psq_l 9, 0(%[acc]), 0, 0\n"
+		"psq_l 10, 8(%[acc]), 0, 0\n"
+		"psq_l 11, 16(%[acc]), 0, 0\n"
+		"psq_l 12, 24(%[acc]), 0, 0\n"
+		"psq_l 13, 32(%[acc]), 0, 0\n"
+		"psq_l 14, 40(%[acc]), 0, 0\n"
+		"mtctr %[n]\n"
+		"1:\n"
+		"psq_l 15, 0(%[px]), 0, 0\n"
+		"psq_l 16, 0(%[py]), 0, 0\n"
+		"psq_l 17, 0(%[pz]), 0, 0\n"
+		"ps_muls0 18, 15, 0\n"
+		"ps_muls0 21, 15, 4\n"
+		"ps_muls0 19, 16, 1\n"
+		"ps_muls0 22, 16, 5\n"
+		"ps_muls0 20, 17, 2\n"
+		"ps_muls0 23, 17, 6\n"
+		"ps_add 18, 18, 19\n"
+		"ps_add 21, 21, 22\n"
+		"ps_add 20, 20, 3\n"
+		"ps_add 23, 23, 7\n"
+		"ps_add 18, 18, 20\n"
+		"ps_add 21, 21, 23\n"
+		// z in 18, w in 21.
+		"ps_add 19, 18, 21\n"
+		"ps_sub 22, 21, 18\n"
+		"ps_mul 24, 8, 18\n"
+		"ps_neg 20, 19\n"
+		"ps_neg 23, 22\n"
+		"ps_neg 25, 21\n"
+		"ps_div 26, 24, 21\n"
+		"ps_add 12, 12, 19\n"
+		"ps_sub 15, 20, 9\n"
+		"ps_sub 16, 23, 10\n"
+		"ps_sub 17, 25, 11\n"
+		"ps_sel 9, 15, 20, 9\n"
+		"ps_sel 10, 16, 23, 10\n"
+		"ps_sel 11, 17, 25, 11\n"
+		"ps_sub 15, 13, 26\n"
+		"ps_sub 16, 26, 14\n"
+		"ps_sel 13, 15, 26, 13\n"
+		"ps_sel 14, 16, 26, 14\n"
+		"addi %[px], %[px], 8\n"
+		"addi %[py], %[py], 8\n"
+		"addi %[pz], %[pz], 8\n"
+		"bdnz 1b\n"
+		"psq_st 9, 0(%[acc]), 0, 0\n"
+		"psq_st 10, 8(%[acc]), 0, 0\n"
+		"psq_st 11, 16(%[acc]), 0, 0\n"
+		"psq_st 12, 24(%[acc]), 0, 0\n"
+		"psq_st 13, 32(%[acc]), 0, 0\n"
+		"psq_st 14, 40(%[acc]), 0, 0\n"
+		BBOX_RESTORE_REGS
+		: [px] "+b"(px), [py] "+b"(py), [pz] "+b"(pz)
+		: [m] "b"(m), [acc] "b"(acc), [n] "r"(pairs), [sv] "b"(save), [vpz] "b"(vpz)
 		: "fr0", "fr1", "fr2", "fr3", "fr4", "fr5", "fr6", "fr7", "fr8", "fr9", "fr10", "fr11", "fr12", "fr13", "ctr", "memory");
 }
 
 static bool BBoxPSCheck() {
 	alignas(8) float m[16];
+	alignas(8) float px[8], py[8], pz[8];
 	float in[24];
 	for (int i = 0; i < 16; i++)
 		m[i] = (float)((i * 37) % 23 - 11) * 0.173f;
 	for (int i = 0; i < 24; i++)
 		in[i] = (float)((i * 53) % 29 - 14) * 0.311f;
-	alignas(8) float zw1[16], zw2[16];
-	alignas(8) float mx1[4] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
+	for (int k = 0; k < 8; k++) {
+		px[k] = in[k * 3];
+		py[k] = in[k * 3 + 1];
+		pz[k] = in[k * 3 + 2];
+	}
+	alignas(8) float zw2[16];
 	alignas(8) float mx2[4] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
-	alignas(8) float zf[8] = { -INFINITY, -INFINITY, -INFINITY, 1.0f, 0.0f, 0.0f };
-	alignas(8) double zd[4] = { FLT_MAX, 1.0, -FLT_MAX, 1.0 };
-	BBoxChunkPS(m, in, 8, zw1, mx1, zf, zd);
 	BBoxChunkScalar(m, in, 8, zw2, mx2);
-	const bool same = memcmp(zw1, zw2, sizeof(zw1)) == 0 && memcmp(mx1, mx2, sizeof(mx1)) == 0;
+	alignas(8) float accA[8];
+	for (int i = 0; i < 8; i++)
+		accA[i] = -INFINITY;
+	BBoxPassA(m, px, py, pz, 4, accA);
+	bool same = true;
+	for (int i = 0; i < 4; i++) {
+		const float v = std::max(accA[i * 2], accA[i * 2 + 1]);
+		if (v != mx2[i])
+			same = false;
+	}
+	// And the pass B values against the scalar z and w.
+	alignas(8) const float vpz[2] = { 1.5f, 1.5f };
+	alignas(8) float accB[12] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, 0.0f, 0.0f, FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX };
+	BBoxPassB(m, px, py, pz, 4, vpz, accB);
+	float mNZW = -INFINITY, mNW = -INFINITY, qMin = FLT_MAX, qMax = -FLT_MAX;
+	for (int k = 0; k < 8; k++) {
+		const float z = zw2[k * 2], w = zw2[k * 2 + 1];
+		mNZW = std::max(mNZW, -(z + w));
+		mNW = std::max(mNW, -w);
+		const float q = (1.5f * z) / w;
+		qMin = std::min(qMin, q);
+		qMax = std::max(qMax, q);
+	}
+	if (std::max(accB[0], accB[1]) != mNZW || std::max(accB[4], accB[5]) != mNW ||
+		std::min(accB[8], accB[9]) != qMin || std::max(accB[10], accB[11]) != qMax)
+		same = false;
 	if (!same)
 		ERROR_LOG(Log::G3D, "Bounding box test: paired singles don't match the scalar code, not using them");
 	return same;
@@ -663,10 +724,8 @@ static bool BBoxPSWorks() {
 	return works;
 }
 #else
-static void BBoxChunkPS(const float *m, const float *in, int n, float *zw, float *mx, float *zf, double *zd) {
-	BBoxChunkScalar(m, in, n, zw, mx);
-	zf[4] = NAN;
-}
+static void BBoxPassA(const float *m, const float *px, const float *py, const float *pz, int pairs, float *acc) {}
+static void BBoxPassB(const float *m, const float *px, const float *py, const float *pz, int pairs, const float *vpz, float *acc) {}
 static bool BBoxPSWorks() {
 	return false;
 }
@@ -689,6 +748,10 @@ static void TestBoundingBoxScalar(const float *m, const void *vdata, const void 
 	memcpy(mp, m, sizeof(mp));
 	alignas(8) float zwOut[64];
 	float pin[96];
+	alignas(8) float px[34], py[34], pz[34];
+	// Pass A's maxima, as pairs of lanes: left, top, right, bottom.
+	alignas(8) float accA[8] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY };
+	alignas(8) const float vpz[2] = { vpZScale, vpZScale };
 	const bool usePS = BBoxPSWorks();
 	float minZ = FLT_MAX, maxZ = -FLT_MAX;
 
@@ -772,23 +835,38 @@ static void TestBoundingBoxScalar(const float *m, const void *vdata, const void 
 		};
 		// Clip space: the X and Y sides into the maxima, Z and W out for the rest.
 		if (usePS) {
-			alignas(8) float zf[8] = { -INFINITY, -INFINITY, -INFINITY, vpZScale, 0.0f, 0.0f };
-			alignas(8) double zd[4] = { FLT_MAX, 1.0, -FLT_MAX, 1.0 };
-			BBoxChunkPS(mp, pin, n, zwOut, mx, zf, zd);
+			// As separate X, Y and Z arrays, padded to an even count with the last vertex (which changes nothing).
+			for (int k = 0; k < n; k++) {
+				px[k] = pin[k * 3 + 0];
+				py[k] = pin[k * 3 + 1];
+				pz[k] = pin[k * 3 + 2];
+			}
+			if (n & 1) {
+				px[n] = px[n - 1];
+				py[n] = py[n - 1];
+				pz[n] = pz[n - 1];
+			}
+			const int pairs = (n + 1) / 2;
+			BBoxPassA(mp, px, py, pz, pairs, accA);
+			alignas(8) float accB[12] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, 0.0f, 0.0f, FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX };
+			BBoxPassB(mp, px, py, pz, pairs, vpz, accB);
 			// All of the chunk's vertices with w > 0 and within -w <= z <= w, and nothing NaN or infinite, is what
-			// the loop below handles the quickest way anyway: inside near and far, nothing outside Z or behind near,
-			// and each num / w counting. Then only the smallest and largest need dividing.
-			if (std::isfinite(zf[4]) && std::isfinite(zf[5]) && zf[2] < 0.0f && zf[0] <= 0.0f && zf[1] <= 0.0f) {
+			// the loop below handles the quickest way: inside near and far, nothing outside Z or behind near, and
+			// each num / w counting.
+			if (std::isfinite(accB[6]) && std::isfinite(accB[7]) && std::max(accB[4], accB[5]) < 0.0f &&
+				std::max(accB[0], accB[1]) <= 0.0f && std::max(accB[2], accB[3]) <= 0.0f) {
+				const float qMin = std::min(accB[8], accB[9]);
+				const float qMax = std::max(accB[10], accB[11]);
 #if PPSSPP_PLATFORM(WIIU)
 				static int checksLeft = 2000;
 				if (checksLeft > 0) {
 					// A test build's check of the above against the loop.
 					checksLeft--;
+					alignas(8) float mxUnused[4] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
+					BBoxChunkScalar(mp, pin, n, zwOut, mxUnused);
 					bool n2 = inN, f2 = inF, o2 = outZ;
 					float nz2 = maxNegZW, mn2 = minZ, mx2 = maxZ;
 					zLoop(n2, f2, o2, nz2, mn2, mx2);
-					const float qMin = (float)zd[0] / (float)zd[1];
-					const float qMax = (float)zd[2] / (float)zd[3];
 					const float mn1 = qMin < minZ ? qMin : minZ, mx1 = qMax > maxZ ? qMax : maxZ;
 					if (!n2 || !f2 || o2 != outZ || (nz2 > 0.0f) != (maxNegZW > 0.0f) || mn1 != mn2 || mx1 != mx2)
 						ERROR_LOG(Log::G3D, "Bounding box check: %d %d %d %d, min %g vs %g, max %g vs %g", n2, f2, o2, nz2 > 0.0f, mn1, mn2, mx1, mx2);
@@ -798,14 +876,15 @@ static void TestBoundingBoxScalar(const float *m, const void *vdata, const void 
 #endif
 				inN = true;
 				inF = true;
-				const float qMin = (float)zd[0] / (float)zd[1];
-				const float qMax = (float)zd[2] / (float)zd[3];
 				if (qMin < minZ)
 					minZ = qMin;
 				if (qMax > maxZ)
 					maxZ = qMax;
 				continue;
 			}
+			// The loop needs each vertex's z and w; the maxima are already in accA.
+			alignas(8) float mxUnused[4] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
+			BBoxChunkScalar(mp, pin, n, zwOut, mxUnused);
 		} else {
 			BBoxChunkScalar(mp, pin, n, zwOut, mx);
 		}
@@ -813,6 +892,10 @@ static void TestBoundingBoxScalar(const float *m, const void *vdata, const void 
 
 	}
 
+	if (usePS) {
+		for (int i = 0; i < 4; i++)
+			mx[i] = BBoxMax(BBoxMax(mx[i], accA[i * 2]), accA[i * 2 + 1]);
+	}
 	const bool inL = mx[0] >= 0.0f, inT = mx[1] >= 0.0f, inR = mx[2] >= 0.0f, inB = mx[3] >= 0.0f;
 	const bool behind = maxNegZW > 0.0f;
 	r->insideLeft = inL; r->insideRight = inR; r->insideTop = inT; r->insideBottom = inB;
