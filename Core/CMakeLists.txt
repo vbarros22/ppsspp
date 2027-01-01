@@ -86,9 +86,16 @@ list(APPEND CoreExtra
 )
 
 list(APPEND CoreExtra
+	MIPS/PPC/PpcAlloc.cpp
+	MIPS/PPC/PpcAlloc.h
 	MIPS/PPC/PpcCompFPU.cpp
 	MIPS/PPC/PpcJit.cpp
 	MIPS/PPC/PpcJit.h
+	MIPS/PPC/cafejit/arch.h
+	MIPS/PPC/cafejit/codegen.cpp
+	MIPS/PPC/cafejit/codegen.h
+	MIPS/PPC/cafejit/ir.cpp
+	MIPS/PPC/cafejit/ir.h
 )
 
 list(APPEND CoreExtra

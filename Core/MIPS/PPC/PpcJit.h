@@ -12,12 +12,15 @@
 // A copy of the GPL 2.0 should have been included with the program.
 // If not, see http://www.gnu.org/licenses/
 
-// IR to 32-bit PowerPC (Wii U Espresso). First stage: no register cache, guest registers live in
-// MIPSState and every op loads and stores them. Ops without a native version call the IR
-// interpreter for that one instruction.
+// IR to 32-bit PowerPC (Wii U Espresso). Blocks go through CafeJIT (PpcAlloc.cpp), which keeps guest
+// registers in host registers across the block. The CompIR_ functions here load and store MIPSState
+// around every op: they emit what CafeJIT leaves to them, or all of the block when it's turned off
+// (JitDisable::REGALLOC_GPR). Ops without a native version call the IR interpreter for that one
+// instruction.
 
 #pragma once
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -29,8 +32,13 @@
 
 namespace MIPSComp {
 
+struct PpcAllocState;
+
 class PpcJitBackend : public PpcGen::PpcCodeBlock, public IRNativeBackend {
 public:
+	// Words in the dispatcher's stack frame for values CafeJIT spills.
+	static constexpr int SPILL_SLOTS = 128;
+
 	PpcJitBackend(JitOptions &jo);
 	~PpcJitBackend();
 
@@ -48,6 +56,14 @@ public:
 	}
 
 private:
+	friend class PpcRawEmitter;
+
+	// Compiles the block with registers allocated across it, appending each instruction's address.
+	// Returns false with nothing emitted if it can't.
+	bool CompileAllocated(const IRInst *instructions, int count, std::vector<const u8 *> &addresses);
+	// An instruction CafeJIT left to us, reading and writing MIPSState.
+	void CompileRaw(const IRInst &inst);
+
 	void OverwriteExit(int srcOffset, int len, int block_num) override;
 
 	void CompIR_Arith(IRInst inst) override;
@@ -124,6 +140,7 @@ private:
 	// Set when the last IR instruction went through the interpreter (CompIR_Generic).
 	bool lastGeneric_ = false;
 	int logBlocks_ = 0;
+	std::unique_ptr<PpcAllocState> alloc_;
 };
 
 class PpcJit : public IRNativeJit {

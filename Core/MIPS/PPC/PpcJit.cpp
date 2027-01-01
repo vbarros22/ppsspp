@@ -28,6 +28,7 @@
 #include "Core/MemMap.h"
 #include "Core/MIPS/MIPS.h"
 #include "Core/MIPS/IR/IRInterpreter.h"
+#include "Core/MIPS/PPC/PpcAlloc.h"
 #include "Core/MIPS/PPC/PpcJit.h"
 
 namespace MIPSComp {
@@ -50,9 +51,12 @@ static constexpr int MIN_BLOCK_EXIT_LEN = 4;
 // Room for the li/lis+ori of a PC and a b, which is what InvalidateBlock writes.
 static constexpr int MIN_BLOCK_NORMAL_LEN = 12;
 
-// Stack frame of the dispatcher: back chain, LR save word for callees, r14-r31.
+// Stack frame of the dispatcher: back chain, LR save word for callees, CafeJIT's spills, r14-r31, f14-f25.
 static constexpr int SAVED_GPRS = 32 - 14;
-static constexpr int FRAME_SIZE = (8 + SAVED_GPRS * 4 + 15) & ~15;
+static constexpr int SAVED_GPRS_OFFSET = 8 + PpcJitBackend::SPILL_SLOTS * 4;
+static constexpr int SAVED_FPRS = 12;
+static constexpr int SAVED_FPRS_OFFSET = (SAVED_GPRS_OFFSET + SAVED_GPRS * 4 + 7) & ~7;
+static constexpr int FRAME_SIZE = (SAVED_FPRS_OFFSET + SAVED_FPRS * 8 + 15) & ~15;
 
 static_assert(offsetof(MIPSState, downcount) < 0x8000, "downcount must be reachable by d-form");
 static_assert(offsetof(MIPSState, pc) < 0x8000, "pc must be reachable by d-form");
@@ -121,7 +125,9 @@ void PpcJitBackend::GenerateFixedCode(MIPSState *mipsState) {
 	MFLR(R0);
 	STWU(R_SP, R_SP, -FRAME_SIZE);
 	STW(R0, R_SP, FRAME_SIZE + 4);
-	STMW(R14, R_SP, 8);
+	STMW(R14, R_SP, SAVED_GPRS_OFFSET);
+	for (int i = 0; i < SAVED_FPRS; i++)
+		STFD((PpcFReg)(F14 + i), R_SP, SAVED_FPRS_OFFSET + i * 8);
 
 	MOVI2R(MEMBASEREG, (u32)(uintptr_t)mipsState->space->base);
 	MOVI2R(CTXREG, (u32)(uintptr_t)mipsState);
@@ -189,7 +195,9 @@ void PpcJitBackend::GenerateFixedCode(MIPSState *mipsState) {
 	const u8 *quitLoop = GetCodePtr();
 	SetJumpTarget(badCoreState);
 	SaveDowncount();
-	LMW(R14, R_SP, 8);
+	LMW(R14, R_SP, SAVED_GPRS_OFFSET);
+	for (int i = 0; i < SAVED_FPRS; i++)
+		LFD((PpcFReg)(F14 + i), R_SP, SAVED_FPRS_OFFSET + i * 8);
 	LWZ(R0, R_SP, FRAME_SIZE + 4);
 	MTLR(R0);
 	ADDI(R_SP, R_SP, FRAME_SIZE);
@@ -348,6 +356,15 @@ bool PpcJitBackend::CompileBlock(int block_num, u32 startPC, const IRInst *instr
 #ifdef PPC_JIT_VERIFY
 	sizeEstimate += count * 64;
 #endif
+	bool allocate = !jo.Disabled(JitDisable::REGALLOC_GPR);
+#ifdef PPC_JIT_VERIFY
+	// It checks one instruction at a time, through MIPSState.
+	allocate = false;
+#endif
+	// Unlike below, nothing checks the space left along the way.
+	if (allocate && GetSpaceLeft() < 0x1000 + (size_t)count * 256)
+		return false;
+
 	BeginWrite(std::min(GetSpaceLeft(), sizeEstimate));
 
 	bool wroteCheckedOffset = false;
@@ -368,7 +385,8 @@ bool PpcJitBackend::CompileBlock(int block_num, u32 startPC, const IRInst *instr
 
 	std::vector<const u8 *> &addresses = irAddresses_;
 	addresses.clear();
-	for (int i = 0; i < count; ++i) {
+	const bool allocated = allocate && CompileAllocated(instructions, count, addresses);
+	for (int i = 0; i < count && !allocated; ++i) {
 		addresses.push_back(GetCodePtr());
 		CompileInst(instructions[i]);
 
