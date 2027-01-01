@@ -508,8 +508,11 @@ static void BBoxChunkScalar(const float *m, const float *in, int n, float *zw, f
 // chunk, so the compiler never sees (and spills half of) a pair. The matrix pairs are in f0-f7, the maxima in f8-f9;
 // f14-f19 are saved and restored whole around it. GQR0 (plain floats) for psq_l/psq_st, as Cafe OS leaves it, which
 // BBoxPSWorks() checks.
-static void BBoxChunkPS(const float *m, const float *in, int n, float *zw, float *mx) {
-	alignas(8) float save[12];
+// zf: in and out, the maxima of -(z + w), -(w - z) and -w (0-2), the viewport Z scale (3), and the sum of (z, w) (4-5).
+// zd: in and out, as doubles, the num and w (num = Z scale * z) of the smallest num / w (0-1) and of the largest (2-3),
+// picked by comparing exact cross products, as only vertices with w > 0 count when it's used.
+static void BBoxChunkPS(const float *m, const float *in, int n, float *zw, float *mx, float *zf, double *zd) {
+	alignas(8) float save[34];
 	__asm__ volatile(
 		"psq_st 14, 0(%[sv]), 0, 0\n"
 		"psq_st 15, 8(%[sv]), 0, 0\n"
@@ -517,6 +520,17 @@ static void BBoxChunkPS(const float *m, const float *in, int n, float *zw, float
 		"psq_st 17, 24(%[sv]), 0, 0\n"
 		"psq_st 18, 32(%[sv]), 0, 0\n"
 		"psq_st 19, 40(%[sv]), 0, 0\n"
+		"psq_st 20, 48(%[sv]), 0, 0\n"
+		"psq_st 21, 56(%[sv]), 0, 0\n"
+		"psq_st 22, 64(%[sv]), 0, 0\n"
+		"psq_st 23, 72(%[sv]), 0, 0\n"
+		"psq_st 24, 80(%[sv]), 0, 0\n"
+		"psq_st 25, 88(%[sv]), 0, 0\n"
+		"psq_st 26, 96(%[sv]), 0, 0\n"
+		"psq_st 27, 104(%[sv]), 0, 0\n"
+		"psq_st 28, 112(%[sv]), 0, 0\n"
+		"psq_st 29, 120(%[sv]), 0, 0\n"
+		"psq_st 30, 128(%[sv]), 0, 0\n"
 		"psq_l 0, 0(%[m]), 0, 0\n"
 		"psq_l 1, 8(%[m]), 0, 0\n"
 		"psq_l 2, 16(%[m]), 0, 0\n"
@@ -527,6 +541,15 @@ static void BBoxChunkPS(const float *m, const float *in, int n, float *zw, float
 		"psq_l 7, 56(%[m]), 0, 0\n"
 		"psq_l 8, 0(%[mx]), 0, 0\n"
 		"psq_l 9, 8(%[mx]), 0, 0\n"
+		"lfs 28, 0(%[zf])\n"
+		"lfs 29, 4(%[zf])\n"
+		"lfs 30, 8(%[zf])\n"
+		"lfs 27, 12(%[zf])\n"
+		"psq_l 22, 16(%[zf]), 0, 0\n"
+		"lfd 23, 0(%[zd])\n"
+		"lfd 24, 8(%[zd])\n"
+		"lfd 25, 16(%[zd])\n"
+		"lfd 26, 24(%[zd])\n"
 		"mtctr %[n]\n"
 		"1:\n"
 		"lfs 10, 0(%[in])\n"
@@ -555,19 +578,63 @@ static void BBoxChunkPS(const float *m, const float *in, int n, float *zw, float
 		"ps_sel 8, 15, 13, 8\n"
 		"ps_sub 16, 14, 9\n"
 		"ps_sel 9, 16, 14, 9\n"
+		// Z: the sum (for NaNs and infinities), then -(z + w), -(w - z) and -w into their maxima.
+		"ps_add 22, 22, 18\n"
+		"fadds 13, 18, 19\n"
+		"fsubs 14, 19, 18\n"
+		"fneg 13, 13\n"
+		"fsubs 15, 13, 28\n"
+		"fsel 28, 15, 13, 28\n"
+		"fneg 14, 14\n"
+		"fsubs 15, 14, 29\n"
+		"fsel 29, 15, 14, 29\n"
+		"fneg 16, 19\n"
+		"fsubs 15, 16, 30\n"
+		"fsel 30, 15, 16, 30\n"
+		// num = scale * z; num / w below the smallest if dnMin * w - num * dwMin >= 0 (w and dwMin > 0).
+		"fmuls 16, 27, 18\n"
+		"fmul 13, 23, 19\n"
+		"fmul 14, 16, 24\n"
+		"fsub 13, 13, 14\n"
+		"fsel 23, 13, 16, 23\n"
+		"fsel 24, 13, 19, 24\n"
+		"fmul 13, 16, 26\n"
+		"fmul 14, 25, 19\n"
+		"fsub 13, 13, 14\n"
+		"fsel 25, 13, 16, 25\n"
+		"fsel 26, 13, 19, 26\n"
 		"addi %[in], %[in], 12\n"
 		"addi %[zw], %[zw], 8\n"
 		"bdnz 1b\n"
 		"psq_st 8, 0(%[mx]), 0, 0\n"
 		"psq_st 9, 8(%[mx]), 0, 0\n"
+		"stfs 28, 0(%[zf])\n"
+		"stfs 29, 4(%[zf])\n"
+		"stfs 30, 8(%[zf])\n"
+		"psq_st 22, 16(%[zf]), 0, 0\n"
+		"stfd 23, 0(%[zd])\n"
+		"stfd 24, 8(%[zd])\n"
+		"stfd 25, 16(%[zd])\n"
+		"stfd 26, 24(%[zd])\n"
 		"psq_l 14, 0(%[sv]), 0, 0\n"
 		"psq_l 15, 8(%[sv]), 0, 0\n"
 		"psq_l 16, 16(%[sv]), 0, 0\n"
 		"psq_l 17, 24(%[sv]), 0, 0\n"
 		"psq_l 18, 32(%[sv]), 0, 0\n"
 		"psq_l 19, 40(%[sv]), 0, 0\n"
+		"psq_l 20, 48(%[sv]), 0, 0\n"
+		"psq_l 21, 56(%[sv]), 0, 0\n"
+		"psq_l 22, 64(%[sv]), 0, 0\n"
+		"psq_l 23, 72(%[sv]), 0, 0\n"
+		"psq_l 24, 80(%[sv]), 0, 0\n"
+		"psq_l 25, 88(%[sv]), 0, 0\n"
+		"psq_l 26, 96(%[sv]), 0, 0\n"
+		"psq_l 27, 104(%[sv]), 0, 0\n"
+		"psq_l 28, 112(%[sv]), 0, 0\n"
+		"psq_l 29, 120(%[sv]), 0, 0\n"
+		"psq_l 30, 128(%[sv]), 0, 0\n"
 		: [in] "+b"(in), [zw] "+b"(zw)
-		: [m] "b"(m), [mx] "b"(mx), [n] "r"(n), [sv] "b"(save)
+		: [m] "b"(m), [mx] "b"(mx), [n] "r"(n), [sv] "b"(save), [zf] "b"(zf), [zd] "b"(zd)
 		: "fr0", "fr1", "fr2", "fr3", "fr4", "fr5", "fr6", "fr7", "fr8", "fr9", "fr10", "fr11", "fr12", "fr13", "ctr", "memory");
 }
 
@@ -581,7 +648,9 @@ static bool BBoxPSCheck() {
 	alignas(8) float zw1[16], zw2[16];
 	alignas(8) float mx1[4] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
 	alignas(8) float mx2[4] = { -INFINITY, -INFINITY, -INFINITY, -INFINITY };
-	BBoxChunkPS(m, in, 8, zw1, mx1);
+	alignas(8) float zf[8] = { -INFINITY, -INFINITY, -INFINITY, 1.0f, 0.0f, 0.0f };
+	alignas(8) double zd[4] = { FLT_MAX, 1.0, -FLT_MAX, 1.0 };
+	BBoxChunkPS(m, in, 8, zw1, mx1, zf, zd);
 	BBoxChunkScalar(m, in, 8, zw2, mx2);
 	const bool same = memcmp(zw1, zw2, sizeof(zw1)) == 0 && memcmp(mx1, mx2, sizeof(mx1)) == 0;
 	if (!same)
@@ -594,8 +663,9 @@ static bool BBoxPSWorks() {
 	return works;
 }
 #else
-static void BBoxChunkPS(const float *m, const float *in, int n, float *zw, float *mx) {
+static void BBoxChunkPS(const float *m, const float *in, int n, float *zw, float *mx, float *zf, double *zd) {
 	BBoxChunkScalar(m, in, n, zw, mx);
+	zf[4] = NAN;
 }
 static bool BBoxPSWorks() {
 	return false;
@@ -652,58 +722,95 @@ static void TestBoundingBoxScalar(const float *m, const void *vdata, const void 
 				pin[k] = (float)(d - magic) * intScale;
 			}
 		}
-		// Clip space: the X and Y sides into the maxima, Z and W out for the rest.
-		if (usePS) {
-			BBoxChunkPS(mp, pin, n, zwOut, mx);
-		} else {
-			BBoxChunkScalar(mp, pin, n, zwOut, mx);
-		}
-		for (int k = 0; k < n; k++) {
-			const float z = zwOut[k * 2 + 0];
-			const float w = zwOut[k * 2 + 1];
-			// Divisions are slow here (fdivs, ~18 cycles), so they're skipped where they can't change anything.
-			const float zw = z + w, wz = w - z;
-			// Any zw < 0 is the smallest zw < 0: the same as the largest -zw > 0.
-			maxNegZW = BBoxMax(maxNegZW, -zw);
-			if (w > 0.0f && zw >= 0.0f && wz >= 0.0f) {
-				// deltaZ is positive then: both distances are too.
-				inN = true;
-				inF = true;
-			} else {
-				const float deltaZ = (1.0f / w) * 0.0000304f;
-				const float nearDist = zw + deltaZ;
-				const float farDist = wz + deltaZ;
-				if (nearDist >= 0.0f)
+		auto zLoop = [&](bool &inN, bool &inF, bool &outZ, float &maxNegZW, float &minZ, float &maxZ) {
+			for (int k = 0; k < n; k++) {
+				const float z = zwOut[k * 2 + 0];
+				const float w = zwOut[k * 2 + 1];
+				// Divisions are slow here (fdivs, ~18 cycles), so they're skipped where they can't change anything.
+				const float zw = z + w, wz = w - z;
+				// Any zw < 0 is the smallest zw < 0: the same as the largest -zw > 0.
+				maxNegZW = BBoxMax(maxNegZW, -zw);
+				if (w > 0.0f && zw >= 0.0f && wz >= 0.0f) {
+					// deltaZ is positive then: both distances are too.
 					inN = true;
-				if (farDist >= 0.0f)
 					inF = true;
-				if (nearDist < 0.0f || farDist < 0.0f)
-					outZ = true;
-			}
+				} else {
+					const float deltaZ = (1.0f / w) * 0.0000304f;
+					const float nearDist = zw + deltaZ;
+					const float farDist = wz + deltaZ;
+					if (nearDist >= 0.0f)
+						inN = true;
+					if (farDist >= 0.0f)
+						inF = true;
+					if (nearDist < 0.0f || farDist < 0.0f)
+						outZ = true;
+				}
 
-			if (!(depthClip && zw < 0.0f)) {
-				const float num = vpZScale * z;
-				if (w > 0.0f) {
-					// round(num / w) can only pass minZ (a float) if num / w does, which the exact products of
-					// floats in doubles tell without dividing.
-					const double dn = num, dw = w;
-					if (dn < (double)minZ * dw || dn > (double)maxZ * dw) {
+				if (!(depthClip && zw < 0.0f)) {
+					const float num = vpZScale * z;
+					if (w > 0.0f) {
+						// round(num / w) can only pass minZ (a float) if num / w does, which the exact products of
+						// floats in doubles tell without dividing.
+						const double dn = num, dw = w;
+						if (dn < (double)minZ * dw || dn > (double)maxZ * dw) {
+							const float projZ = num / w;
+							if (projZ < minZ)
+								minZ = projZ;
+							if (projZ > maxZ)
+								maxZ = projZ;
+						}
+					} else {
+						// NaN compares false, so it's never picked.
 						const float projZ = num / w;
 						if (projZ < minZ)
 							minZ = projZ;
 						if (projZ > maxZ)
 							maxZ = projZ;
 					}
-				} else {
-					// NaN compares false, so it's never picked.
-					const float projZ = num / w;
-					if (projZ < minZ)
-						minZ = projZ;
-					if (projZ > maxZ)
-						maxZ = projZ;
 				}
 			}
+		};
+		// Clip space: the X and Y sides into the maxima, Z and W out for the rest.
+		if (usePS) {
+			alignas(8) float zf[8] = { -INFINITY, -INFINITY, -INFINITY, vpZScale, 0.0f, 0.0f };
+			alignas(8) double zd[4] = { FLT_MAX, 1.0, -FLT_MAX, 1.0 };
+			BBoxChunkPS(mp, pin, n, zwOut, mx, zf, zd);
+			// All of the chunk's vertices with w > 0 and within -w <= z <= w, and nothing NaN or infinite, is what
+			// the loop below handles the quickest way anyway: inside near and far, nothing outside Z or behind near,
+			// and each num / w counting. Then only the smallest and largest need dividing.
+			if (std::isfinite(zf[4]) && std::isfinite(zf[5]) && zf[2] < 0.0f && zf[0] <= 0.0f && zf[1] <= 0.0f) {
+#if PPSSPP_PLATFORM(WIIU)
+				static int checksLeft = 2000;
+				if (checksLeft > 0) {
+					// A test build's check of the above against the loop.
+					checksLeft--;
+					bool n2 = inN, f2 = inF, o2 = outZ;
+					float nz2 = maxNegZW, mn2 = minZ, mx2 = maxZ;
+					zLoop(n2, f2, o2, nz2, mn2, mx2);
+					const float qMin = (float)zd[0] / (float)zd[1];
+					const float qMax = (float)zd[2] / (float)zd[3];
+					const float mn1 = qMin < minZ ? qMin : minZ, mx1 = qMax > maxZ ? qMax : maxZ;
+					if (!n2 || !f2 || o2 != outZ || (nz2 > 0.0f) != (maxNegZW > 0.0f) || mn1 != mn2 || mx1 != mx2)
+						ERROR_LOG(Log::G3D, "Bounding box check: %d %d %d %d, min %g vs %g, max %g vs %g", n2, f2, o2, nz2 > 0.0f, mn1, mn2, mx1, mx2);
+					if (checksLeft == 0)
+						INFO_LOG(Log::G3D, "Bounding box checks done");
+				}
+#endif
+				inN = true;
+				inF = true;
+				const float qMin = (float)zd[0] / (float)zd[1];
+				const float qMax = (float)zd[2] / (float)zd[3];
+				if (qMin < minZ)
+					minZ = qMin;
+				if (qMax > maxZ)
+					maxZ = qMax;
+				continue;
+			}
+		} else {
+			BBoxChunkScalar(mp, pin, n, zwOut, mx);
 		}
+		zLoop(inN, inF, outZ, maxNegZW, minZ, maxZ);
+
 	}
 
 	const bool inL = mx[0] >= 0.0f, inT = mx[1] >= 0.0f, inR = mx[2] >= 0.0f, inB = mx[3] >= 0.0f;
